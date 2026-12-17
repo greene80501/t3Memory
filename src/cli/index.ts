@@ -118,6 +118,9 @@ COMMANDS
   remember <key> <title> <content> [--category ...] [--workspace <p>] [--supersedes <key,key>]
                                        Save a durable cross-agent memory note
   memories [--query <q>] [--all]       List or search saved memory notes (--all includes retired ones)
+  forget <id> [--undo] [--list]        Remove a chat from DB & search indexes and prevent re-import
+  exclude [list|add <glob>|remove <glob>]
+                                       Manage excluded folder/path/chat patterns (e.g. "~/work/client-x/**")
   maintain                             Retire duplicate memories and refresh auto-dream memories (runs daily in the MCP server)
   memory-history <key>                 Show a memory's current and past versions
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
@@ -460,6 +463,74 @@ export async function runCli(argv: string[]): Promise<void> {
       if (note.possibleConflicts.length) {
         console.log(`Possibly conflicting (still active): ${note.possibleConflicts.map((m) => m.key).join(', ')} — use --supersedes to retire.`);
       }
+      return;
+    }
+
+    if (cmd === 'forget') {
+      if (flags.list) {
+        const list = db.listForgotten();
+        if (list.length === 0) {
+          console.log('No forgotten conversations.');
+        } else {
+          for (const f of list) console.log(`  - ${f.id} (${formatIsoDate(f.forgottenAt)})`);
+        }
+        return;
+      }
+      const id = positionals[0];
+      if (!id) {
+        console.error('Usage: t3memory forget <id> [--undo] [--list]');
+        process.exitCode = 1;
+        return;
+      }
+      if (flags.undo) {
+        const ok = db.unforgetConversation(id);
+        console.log(ok ? `Removed tombstone for "${id}" (run sync to re-import).` : `No tombstone found for "${id}".`);
+        return;
+      }
+      const res = db.forgetConversation(id);
+      console.log(
+        res.deleted
+          ? `Forgot ${res.id}${res.shortId ? ` (${res.shortId})` : ''} — removed from database and search indexes.`
+          : `Recorded tombstone for "${res.id}" (not currently in database).`,
+      );
+      return;
+    }
+
+    if (cmd === 'exclude') {
+      const sub = positionals[0] ?? 'list';
+      const cfg = loadConfig();
+      if (sub === 'list') {
+        if (cfg.exclude.length === 0) {
+          console.log('No exclude patterns configured.');
+        } else {
+          for (const p of cfg.exclude) console.log(`  - ${p}`);
+        }
+        return;
+      }
+      const pattern = positionals[1];
+      if (!pattern) {
+        console.error('Usage: t3memory exclude [list | add <glob> | remove <glob>]');
+        process.exitCode = 1;
+        return;
+      }
+      if (sub === 'add') {
+        if (!cfg.exclude.includes(pattern)) {
+          cfg.exclude.push(pattern);
+          saveConfig(cfg);
+        }
+        const pruned = db.pruneExcluded(cfg.exclude);
+        console.log(`Excluded "${pattern}" (purged ${pruned} already-indexed conversation(s)).`);
+        return;
+      }
+      if (sub === 'remove') {
+        const before = cfg.exclude.length;
+        cfg.exclude = cfg.exclude.filter((p) => p !== pattern);
+        saveConfig(cfg);
+        console.log(cfg.exclude.length < before ? `Removed exclude pattern "${pattern}".` : `Pattern "${pattern}" not found.`);
+        return;
+      }
+      console.error('Usage: t3memory exclude [list | add <glob> | remove <glob>]');
+      process.exitCode = 1;
       return;
     }
 

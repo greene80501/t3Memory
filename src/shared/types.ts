@@ -137,6 +137,8 @@ export interface RemoteHost {
 export interface T3MemoryConfig {
   extraSources: ExtraImportSource[];
   remotes: RemoteHost[];
+  /** Glob patterns or conversation IDs to exclude from indexing (e.g. "~/work/client-x/**"). */
+  exclude: string[];
   includeSubagents: boolean;
   autoSyncMinIntervalMs: number;
   /** Build semantic vectors for new/changed chats in the background after each sync (default true). */

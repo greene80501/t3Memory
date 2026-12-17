@@ -429,7 +429,8 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
     'memory',
     'Manage durable memories, embeddings, consolidation, and sync.',
     {
-      action: z.enum(['get', 'save', 'delete', 'history', 'dream', 'embed', 'sync', 'status']),
+      action: z.enum(['get', 'save', 'delete', 'forget', 'history', 'dream', 'embed', 'sync', 'status']),
+      id: z.string().optional().describe('Conversation ID or short ID (for action="forget").'),
       query: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       workspace: z.string().optional(),
@@ -543,6 +544,24 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
           lines.push(`- ${formatIsoDate(v.validFrom)} → ${formatIsoDate(v.validUntil)} [${v.reason}]: ${v.title} — ${truncate(v.content, 200)}`);
         }
         return { content: [{ type: 'text', text: redactSecrets(lines.join('\n')) }] };
+      }
+
+      if (args.action === 'forget') {
+        const target = args.id ?? args.key ?? args.sourceConversationId;
+        if (!target) {
+          return { content: [{ type: 'text', text: 'action="forget" requires id.' }] };
+        }
+        const res = engine.db.forgetConversation(target);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: res.deleted
+                ? `Forgot ${res.id}${res.shortId ? ` (${res.shortId})` : ''} — removed from database and search indexes.`
+                : `Recorded tombstone for "${res.id}".`,
+            },
+          ],
+        };
       }
 
       if (args.action === 'delete') {

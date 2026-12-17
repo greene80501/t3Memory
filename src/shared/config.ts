@@ -38,6 +38,7 @@ export function loadConfig(): T3MemoryConfig {
   const defaults: T3MemoryConfig = {
     extraSources: [],
     remotes: [],
+    exclude: [],
     includeSubagents: false,
     autoSyncMinIntervalMs: 8000,
     autoEmbed: true,
@@ -53,6 +54,9 @@ export function loadConfig(): T3MemoryConfig {
       extraSources: Array.isArray(parsed.extraSources) ? parsed.extraSources : [],
       remotes: Array.isArray(parsed.remotes)
         ? parsed.remotes.filter((r: unknown) => r && typeof (r as { host?: unknown }).host === 'string')
+        : [],
+      exclude: Array.isArray(parsed.exclude)
+        ? parsed.exclude.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
         : [],
       includeSubagents: Boolean(parsed.includeSubagents),
       autoSyncMinIntervalMs:
@@ -104,6 +108,84 @@ export function normalizeWorkspacePath(raw: string | null | undefined): string |
     cleaned = cleaned[0].toUpperCase() + cleaned.slice(1);
   }
   return cleaned || null;
+}
+
+function globToRegExp(glob: string, caseInsensitive: boolean): RegExp {
+  let re = '^';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        // `**/` matches zero or more directories; trailing `**` matches anything
+        if (glob[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  re += '$';
+  return new RegExp(re, caseInsensitive ? 'i' : '');
+}
+
+function normalizeExcludePattern(raw: string): string {
+  let p = raw.trim();
+  if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) {
+    p = path.join(getHomeDir(), p.slice(1));
+  }
+  return p.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+/**
+ * Match a normalized path or conversation ID against user-configured `exclude` globs.
+ * Supports `~/` expansion, `*`, `**`, `?`, exact ID matches, and directory prefix matches.
+ */
+export function matchesExcludePattern(target: string | null | undefined, patterns: string[]): boolean {
+  if (!target || patterns.length === 0) return false;
+  const normTarget = normalizeWorkspacePath(target) ?? target.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normTarget) return false;
+  const ci = process.platform === 'win32';
+  const targetCmp = ci ? normTarget.toLowerCase() : normTarget;
+
+  for (const rawPat of patterns) {
+    const pat = normalizeExcludePattern(rawPat);
+    if (!pat) continue;
+    const patCmp = ci ? pat.toLowerCase() : pat;
+    if (!/[*?]/.test(pat)) {
+      if (targetCmp === patCmp || targetCmp.startsWith(`${patCmp}/`)) return true;
+      continue;
+    }
+    if (globToRegExp(pat, ci).test(normTarget)) return true;
+    // Allow `~/work/client-x/**` to also exclude the exact `~/work/client-x` directory itself
+    if (pat.endsWith('/**')) {
+      const base = pat.slice(0, -3);
+      const baseCmp = ci ? base.toLowerCase() : base;
+      if (targetCmp === baseCmp || globToRegExp(base, ci).test(normTarget)) return true;
+    }
+  }
+  return false;
+}
+
+export function isConversationExcluded(
+  c: { id?: string; shortId?: string | null; workspace?: string | null; sourcePath?: string | null },
+  patterns: string[],
+): boolean {
+  if (patterns.length === 0) return false;
+  return (
+    matchesExcludePattern(c.id, patterns) ||
+    matchesExcludePattern(c.shortId, patterns) ||
+    matchesExcludePattern(c.workspace, patterns) ||
+    matchesExcludePattern(c.sourcePath, patterns)
+  );
 }
 
 export function getDefaultAgentPaths() {

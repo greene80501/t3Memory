@@ -11,7 +11,7 @@ import {
   findFuzzyVocabMatches,
   parseSearchQuery,
 } from '../search/ranking.js';
-import { ensureDataDir, getDbPath, normalizeWorkspacePath } from '../shared/config.js';
+import { ensureDataDir, getDbPath, isConversationExcluded, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
 import { isT3MemoryInternalPrompt } from '../shared/internal.js';
 import { redactSecrets } from '../shared/redact.js';
 import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
@@ -311,6 +311,11 @@ export class T3MemoryDatabase {
         mtime_ms INTEGER NOT NULL DEFAULT 0,
         size_bytes INTEGER NOT NULL DEFAULT 0,
         last_synced_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS forgotten_conversations (
+        id TEXT PRIMARY KEY,
+        forgotten_at INTEGER NOT NULL
       );
     `);
 
@@ -638,6 +643,8 @@ export class T3MemoryDatabase {
       this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
       this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
       this.db.prepare('DELETE FROM embeddings WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM chunk_embeddings WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM conversation_files WHERE conversation_id = ?').run(id);
       this.db.prepare('UPDATE conversations SET mirror_of = NULL WHERE mirror_of = ?').run(id);
       this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
       this.db.exec('COMMIT');
@@ -651,11 +658,77 @@ export class T3MemoryDatabase {
     return true;
   }
 
+  public isForgotten(id: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM forgotten_conversations WHERE id = ?').get(id));
+  }
+
+  public listForgotten(): Array<{ id: string; forgottenAt: number }> {
+    return (
+      this.db
+        .prepare('SELECT id, forgotten_at FROM forgotten_conversations ORDER BY forgotten_at DESC')
+        .all() as Array<{ id: string; forgotten_at: number }>
+    ).map((r) => ({ id: String(r.id), forgottenAt: Number(r.forgotten_at) }));
+  }
+
+  /**
+   * Permanently remove a conversation from the DB and search indexes and record a tombstone so
+   * future syncs never re-import it (unless undone via `unforgetConversation`).
+   */
+  public forgetConversation(idOrShortId: string): {
+    id: string;
+    shortId: string | null;
+    deleted: boolean;
+  } {
+    const existing = this.getConversation(idOrShortId);
+    const targetId = existing?.id ?? idOrShortId.trim();
+    const deleted = existing ? this.deleteConversation(existing.id) : false;
+    if (targetId) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO forgotten_conversations (id, forgotten_at) VALUES (?, ?)')
+        .run(targetId, Date.now());
+    }
+    return { id: targetId, shortId: existing?.shortId ?? null, deleted };
+  }
+
+  public unforgetConversation(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM forgotten_conversations WHERE id = ?').run(id.trim());
+    return Number(res.changes) > 0;
+  }
+
+  /** Delete any already-indexed conversations matching `exclude` patterns. */
+  public pruneExcluded(patterns: string[]): number {
+    if (patterns.length === 0) return 0;
+    const rows = this.db
+      .prepare('SELECT id, short_id, workspace, source_path FROM conversations')
+      .all() as Array<{ id: string; short_id: string; workspace: string | null; source_path: string }>;
+    let removed = 0;
+    for (const r of rows) {
+      if (isConversationExcluded({ id: r.id, shortId: r.short_id, workspace: r.workspace, sourcePath: r.source_path }, patterns)) {
+        if (this.deleteConversation(r.id)) removed++;
+      }
+    }
+    return removed;
+  }
+
   public upsertConversations(convs: ImportedConversation[]): number {
     // Never index t3Memory's own LLM jobs that an agent CLI logged as a session.
     const internal = convs.filter((c) => isT3MemoryInternalPrompt(c.messages.find((m) => m.role === 'user')?.content));
     for (const c of internal) this.deleteConversation(c.id);
     if (internal.length > 0) convs = convs.filter((c) => !internal.includes(c));
+    if (convs.length === 0) return 0;
+
+    // Respect forgotten tombstones and user-configured exclude patterns.
+    const excludePatterns = loadConfig().exclude;
+    const filtered: ImportedConversation[] = [];
+    for (const c of convs) {
+      if (this.isForgotten(c.id)) continue;
+      if (excludePatterns.length > 0 && isConversationExcluded(c, excludePatterns)) {
+        this.deleteConversation(c.id);
+        continue;
+      }
+      filtered.push(c);
+    }
+    convs = filtered;
     if (convs.length === 0) return 0;
 
     const getClean = this.db.prepare('SELECT clean_title, clean_summary FROM conversations WHERE id = ?');
