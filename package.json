@@ -45,6 +45,7 @@
     "dream": "node dist/bin.mjs dream",
     "status": "node dist/bin.mjs status",
     "mcp": "node dist/bin.mjs mcp",
+    "prepare": "npm run build",
     "prepack": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run build && npm test",
     "install-global": "node scripts/install-global.mjs",
