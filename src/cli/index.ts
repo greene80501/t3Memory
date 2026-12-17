@@ -16,6 +16,7 @@ import {
 } from '../shared/config.js';
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
 import type { AgentSource, ExtraImportSource, MemoryNote } from '../shared/types.js';
+import { buildWorkspaceBriefing } from '../sync/brief.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
 
@@ -27,6 +28,7 @@ const GLOBAL_RULE_BLOCK = `${RULE_START}
 
 You have the \`t3memory\` MCP server with unified, auto-synced access to the user's previous conversations across **Codex, Claude Code, Antigravity, T3 Code, OpenCode**, and imported chat archives, plus persistent cross-agent memory.
 
+- When you start working in a repo, call \`context({ workspace: <cwd> })\` once to load what was decided there before.
 - Whenever the user references prior chats, past projects, machine setups, preferences, or "what we did before", call \`t3memory\` proactively instead of guessing or asking them to repeat context.
 - Fast lookup pattern (1–2 calls):
   1. \`search({ query, boostWorkspace })\` or \`list({ source?, workspace?, limit? })\` to scan titles, summaries, and highlighted snippets.
@@ -91,6 +93,48 @@ function upsertMarkedBlock(filePath: string, block: string, remove = false): 'up
   return 'updated';
 }
 
+const HOOK_MARKER = ' brief --hook';
+
+export function claudeSettingsPath(): string {
+  return path.join(getHomeDir(), '.claude', 'settings.json');
+}
+
+/** Absolute command for hooks, so they work without t3memory on PATH. */
+function selfCommand(args: string): string {
+  const script = process.argv[1] ? path.resolve(process.argv[1]) : 't3memory';
+  return `"${process.execPath}" "${script}"${args}`;
+}
+
+/**
+ * Add (or remove) a Claude Code SessionStart hook that injects the workspace briefing.
+ * Idempotent; leaves every other setting and hook untouched.
+ */
+export function installClaudeSessionHook(remove = false): 'updated' | 'removed' | 'unchanged' {
+  const file = claudeSettingsPath();
+  const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '{}';
+  const settings = JSON.parse(raw || '{}') as { hooks?: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>> };
+  const groups = settings.hooks?.SessionStart ?? [];
+  const isOurs = (h: { command?: string }) => typeof h.command === 'string' && h.command.includes(HOOK_MARKER);
+  const cleaned = groups
+    .map((g) => ({ ...g, hooks: (g.hooks ?? []).filter((h) => !isOurs(h)) }))
+    .filter((g) => g.hooks.length > 0);
+  const hadOurs = groups.some((g) => (g.hooks ?? []).some(isOurs));
+  if (remove) {
+    if (!hadOurs) return 'unchanged';
+  } else {
+    cleaned.push({ matcher: 'startup|clear|compact', hooks: [{ type: 'command', command: selfCommand(HOOK_MARKER) }] });
+  }
+  settings.hooks = { ...(settings.hooks ?? {}), SessionStart: cleaned };
+  if (settings.hooks.SessionStart.length === 0) delete settings.hooks.SessionStart;
+  if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+  const next = JSON.stringify(settings, null, 2) + '\n';
+  if (next === raw) return 'unchanged';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.t3memory-backup`);
+  fs.writeFileSync(file, next, 'utf8');
+  return remove ? 'removed' : 'updated';
+}
+
 function printHelp(): void {
   console.log(`${APP_NAME} v${APP_VERSION} — Unified Cross-Agent Conversation History & Memory
 
@@ -117,6 +161,8 @@ COMMANDS
                                        Save a durable cross-agent memory note
   memories [--query <q>] [--all]       List or search saved memory notes (--all includes retired ones)
   memory-history <key>                 Show a memory's current and past versions
+  brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
+  setup-hooks [--remove]               Install a Claude Code SessionStart hook that injects the briefing
   setup-rules [--remove]               Install (or remove) global t3Memory instructions for Claude Code, Codex, and Antigravity
   help                                 Show this help`);
 }
@@ -137,6 +183,38 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   const { positionals, flags } = parseFlags(rest);
+
+  if (cmd === 'setup-hooks') {
+    const status = installClaudeSessionHook(Boolean(flags.remove));
+    console.log(`  [${status}] ${claudeSettingsPath()} (SessionStart -> t3memory brief --hook)`);
+    return;
+  }
+
+  if (cmd === 'brief') {
+    // Hook mode: Claude Code passes {"cwd": ...} on stdin; plain stdout becomes session context.
+    let workspace = typeof flags.workspace === 'string' ? flags.workspace : process.cwd();
+    if (flags.hook) {
+      try {
+        const input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}') as { cwd?: string };
+        if (input.cwd) workspace = input.cwd;
+      } catch {
+        // no/invalid stdin: fall back to process cwd
+      }
+    }
+    try {
+      const bdb = new T3MemoryDatabase();
+      try {
+        const text = buildWorkspaceBriefing(bdb, workspace);
+        if (text) console.log(text);
+      } finally {
+        bdb.close();
+      }
+    } catch (err) {
+      // A briefing must never break session start.
+      if (!flags.hook) throw err;
+    }
+    return;
+  }
 
   if (cmd === 'setup-rules') {
     const home = getHomeDir();

@@ -9,6 +9,7 @@ import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs, truncate } fro
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit } from '../shared/types.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
+import { buildWorkspaceBriefing } from '../sync/brief.js';
 import { registerT3MemoryResources } from './resources.js';
 
 const SOURCE_ENUM = z.enum([
@@ -548,6 +549,19 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   );
 
   registerT3MemoryResources(server, engine);
+
+  server.registerPrompt(
+    'brief',
+    {
+      title: 'Workspace briefing',
+      description: 'Load memories and recent chats for a workspace at the start of a session.',
+      argsSchema: { workspace: z.string().optional() },
+    },
+    async ({ workspace }) => {
+      const text = buildWorkspaceBriefing(engine.db, workspace ?? process.cwd()) || 'No saved context for this workspace yet.';
+      return { messages: [{ role: 'user', content: { type: 'text', text } }] };
+    },
+  );
   return server;
 }
 
