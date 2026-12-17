@@ -600,6 +600,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
 }
 
 export async function startMcpServer(): Promise<void> {
+  process.env.T3MEMORY_MCP_SERVER = '1';
   const db = new T3MemoryDatabase();
   const engine = new T3MemoryEngine(db);
   const server = createT3MemoryMcpServer(engine);

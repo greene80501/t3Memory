@@ -7,6 +7,7 @@ import { getDataDir, loadConfig } from '../shared/config.js';
 import { truncate } from '../shared/text.js';
 import type { ConversationRow } from '../shared/types.js';
 import { ensureOnnxModelFiles, loadOrtModule, meanPoolAndNormalize, ORT_MODULE } from './onnx-runtime.js';
+import { embedViaDaemon, maybeEnsureSharedDaemon } from './embed-daemon.js';
 import { WordPieceTokenizer } from './tokenizer.js';
 
 export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-en-v1.5';
@@ -169,7 +170,10 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
   return ext || null;
 }
 
-export async function embedQuery(query: string, modelName = DEFAULT_EMBED_MODEL): Promise<Float32Array | null> {
+export async function embedQueryInProcess(
+  query: string,
+  modelName = DEFAULT_EMBED_MODEL,
+): Promise<Float32Array | null> {
   const ext = await getLocalEmbedder(modelName);
   if (!ext) return null;
   const text = modelName.toLowerCase().includes('bge') ? `${BGE_QUERY_PREFIX}${query}` : query;
@@ -177,11 +181,40 @@ export async function embedQuery(query: string, modelName = DEFAULT_EMBED_MODEL)
   return new Float32Array(out.data);
 }
 
-export async function embedDocument(text: string, modelName = DEFAULT_EMBED_MODEL): Promise<Float32Array | null> {
+export async function embedDocumentInProcess(
+  text: string,
+  modelName = DEFAULT_EMBED_MODEL,
+): Promise<Float32Array | null> {
   const ext = await getLocalEmbedder(modelName);
   if (!ext) return null;
   const out = await ext(truncate(text, 1600), { pooling: 'mean', normalize: true });
   return new Float32Array(out.data);
+}
+
+export async function embedQuery(query: string, modelName = DEFAULT_EMBED_MODEL): Promise<Float32Array | null> {
+  if (process.env.T3MEMORY_DISABLE_EMBEDDINGS === '1') return null;
+  if (process.env.T3MEMORY_IS_EMBED_DAEMON !== '1' && process.env.T3MEMORY_DISABLE_EMBED_DAEMON !== '1') {
+    const viaDaemon = await embedViaDaemon(query, 'query', modelName);
+    if (viaDaemon) return viaDaemon;
+    if (process.env.T3MEMORY_MCP_SERVER === '1' && (await maybeEnsureSharedDaemon())) {
+      const retry = await embedViaDaemon(query, 'query', modelName);
+      if (retry) return retry;
+    }
+  }
+  return embedQueryInProcess(query, modelName);
+}
+
+export async function embedDocument(text: string, modelName = DEFAULT_EMBED_MODEL): Promise<Float32Array | null> {
+  if (process.env.T3MEMORY_DISABLE_EMBEDDINGS === '1') return null;
+  if (process.env.T3MEMORY_IS_EMBED_DAEMON !== '1' && process.env.T3MEMORY_DISABLE_EMBED_DAEMON !== '1') {
+    const viaDaemon = await embedViaDaemon(text, 'document', modelName);
+    if (viaDaemon) return viaDaemon;
+    if (process.env.T3MEMORY_MCP_SERVER === '1' && (await maybeEnsureSharedDaemon())) {
+      const retry = await embedViaDaemon(text, 'document', modelName);
+      if (retry) return retry;
+    }
+  }
+  return embedDocumentInProcess(text, modelName);
 }
 
 /**

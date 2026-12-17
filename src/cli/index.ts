@@ -3,6 +3,7 @@ import path from 'node:path';
 import { formatDoctorReport, runDoctor, runInit, runUninstall } from './lifecycle.js';
 import { T3MemoryDatabase } from '../db/database.js';
 import { describeEmbedderStatus } from '../search/embeddings.js';
+import { readEmbedDaemonInfo, startEmbedDaemon, stopRunningEmbedDaemon } from '../search/embed-daemon.js';
 import { formatConversationList, formatMemories, formatSearchHits, startMcpServer } from '../mcp/server.js';
 import {
   APP_NAME,
@@ -121,6 +122,8 @@ COMMANDS
   context [--workspace <p>] [--topic <t>] [--limit N]
                                        One-shot briefing (saved memories + matching past chats)
   embed [--force]                      Build/update local ONNX semantic vectors (~768 KB in SQLite)
+  embed-daemon [start|stop|status] [--idle-ms N]
+                                       Run a shared loopback embedder daemon so multiple MCP servers share one ONNX runtime
   dream [--llm] [--backend auto|codex|claude|ollama]
                                        Consolidate active projects/hosts/footprint (use --llm for AI-cleaned titles/summaries & profile)
   sync-remote [<ssh-host>] [--label <name>] [--agents codex,claude-code,t3code]
@@ -168,6 +171,39 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   const { positionals, flags } = parseFlags(rest);
+
+  if (cmd === 'embed-daemon') {
+    const sub = positionals[0] ?? 'start';
+    if (sub === 'status') {
+      const info = readEmbedDaemonInfo();
+      console.log(info ? `Embed daemon running (pid=${info.pid}, port=${info.port})` : 'Embed daemon is not running.');
+      return;
+    }
+    if (sub === 'stop') {
+      const stopped = await stopRunningEmbedDaemon();
+      console.log(stopped ? 'Stopped embed daemon.' : 'Embed daemon was not running.');
+      return;
+    }
+    process.env.T3MEMORY_IS_EMBED_DAEMON = '1';
+    const idleMs = typeof flags['idle-ms'] === 'string' ? Number(flags['idle-ms']) : undefined;
+    const handle = await startEmbedDaemon({ idleMs });
+    if (!process.env.T3MEMORY_QUIET) {
+      console.error(`t3Memory embed-daemon listening on 127.0.0.1:${handle.info.port} (pid=${handle.info.pid})`);
+    }
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        handle.close().finally(resolve);
+      };
+      process.once('SIGINT', done);
+      process.once('SIGTERM', done);
+      handle.closed.then(() => {
+        process.removeListener('SIGINT', done);
+        process.removeListener('SIGTERM', done);
+        resolve();
+      });
+    });
+    return;
+  }
 
   if (cmd === 'setup-hooks') {
     const status = installClaudeSessionHook(Boolean(flags.remove));
