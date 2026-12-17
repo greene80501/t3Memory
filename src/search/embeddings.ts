@@ -7,6 +7,7 @@ import { truncate } from '../shared/text.js';
 import type { ConversationRow } from '../shared/types.js';
 
 export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-en-v1.5';
+const TRANSFORMERS_MODULE = '@huggingface/transformers';
 const BGE_QUERY_PREFIX = 'Represent this sentence for searching relevant passages: ';
 
 type FeatureExtractor = (
@@ -25,6 +26,35 @@ export function getModelsCacheDir(): string {
   return dir;
 }
 
+export interface EmbedderStatus {
+  available: boolean;
+  reason: string | null;
+}
+
+/**
+ * Cheap availability check that never loads the ONNX runtime: semantic search is optional,
+ * so a missing package, disabled env flag, or failed model load only turns vectors off.
+ */
+export function getEmbedderStatus(): EmbedderStatus {
+  if (process.env.T3MEMORY_DISABLE_EMBEDDINGS === '1') {
+    return { available: false, reason: 'disabled by T3MEMORY_DISABLE_EMBEDDINGS=1' };
+  }
+  if (loadFailedReason) return { available: false, reason: loadFailedReason };
+  try {
+    import.meta.resolve(TRANSFORMERS_MODULE);
+  } catch {
+    return {
+      available: false,
+      reason: `optional package ${TRANSFORMERS_MODULE} is not installed (run: npm install ${TRANSFORMERS_MODULE})`,
+    };
+  }
+  return { available: true, reason: null };
+}
+
+export function describeEmbedderStatus(status = getEmbedderStatus()): string {
+  return status.available ? 'semantic search on' : `semantic search off: ${status.reason}`;
+}
+
 export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise<FeatureExtractor | null> {
   if (process.env.T3MEMORY_DISABLE_EMBEDDINGS === '1') return null;
   if (cachedExtractor) return cachedExtractor;
@@ -32,7 +62,15 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
 
   if (!loadingPromise) {
     loadingPromise = (async () => {
-      const transformers = await import('@huggingface/transformers');
+      let transformers: typeof import('@huggingface/transformers');
+      try {
+        transformers = await import(TRANSFORMERS_MODULE);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+        throw new Error(
+          `optional package ${TRANSFORMERS_MODULE} is not installed (run: npm install ${TRANSFORMERS_MODULE})`,
+        );
+      }
       transformers.env.cacheDir = getModelsCacheDir();
       // Keep stdout 100% clean for MCP JSON-RPC!
       const ext = (await transformers.pipeline('feature-extraction', modelName, {
@@ -41,7 +79,8 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
       cachedExtractor = ext;
       return ext;
     })().catch((err) => {
-      loadFailedReason = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      loadFailedReason = msg.startsWith('optional package') ? msg : `embedding model failed to load: ${msg}`;
       loadingPromise = null;
       return null as unknown as FeatureExtractor;
     });

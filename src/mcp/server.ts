@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { T3MemoryDatabase } from '../db/database.js';
+import { describeEmbedderStatus } from '../search/embeddings.js';
 import { APP_NAME, APP_VERSION, getMemoryMarkdownPath } from '../shared/config.js';
 import { redactSecrets } from '../shared/redact.js';
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs, truncate } from '../shared/text.js';
@@ -424,7 +425,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
           `t3Memory v${APP_VERSION}`,
           `DB: ${engine.db.dbPath}`,
           `Mirror: ${getMemoryMarkdownPath()}`,
-          `Readable: ${stats.withBody} (catalog-only: ${stats.catalogOnly}) | Messages: ${stats.messages} | Vectors: ${stats.embeddings} | Memories: ${stats.memories}`,
+          `Readable: ${stats.withBody} (catalog-only: ${stats.catalogOnly}) | Messages: ${stats.messages} | Vectors: ${stats.embeddings} — ${describeEmbedderStatus()} | Memories: ${stats.memories}`,
           ...Object.entries(stats.bySource).map(
             ([src, info]) => `  - ${src}: ${info.withBody}/${info.total} (${formatIsoDate(info.latestAt)})`,
           ),

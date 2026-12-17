@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { T3MemoryDatabase } from '../db/database.js';
+import { describeEmbedderStatus } from '../search/embeddings.js';
 import { formatConversationList, formatMemories, formatSearchHits, startMcpServer } from '../mcp/server.js';
 import {
   APP_NAME,
@@ -177,7 +178,7 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log(`Memory mirror: ${getMemoryMarkdownPath()}`);
       console.log(`Conversations: ${stats.withBody} readable, ${stats.catalogOnly} catalog-only (${stats.conversations} total)`);
       console.log(`Messages:      ${stats.messages}`);
-      console.log(`Vectors:       ${stats.embeddings}`);
+      console.log(`Vectors:       ${stats.embeddings} — ${describeEmbedderStatus()}`);
       console.log(`Memories:      ${stats.memories}`);
       console.log('\nBy source:');
       for (const [src, info] of Object.entries(stats.bySource)) {
