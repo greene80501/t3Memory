@@ -296,7 +296,7 @@ async function runMcpBench(tmpHome) {
     env: {
       ...process.env,
       T3MEMORY_HOME: tmpHome,
-      T3MEMORY_MODELS_DIR: path.join(os.homedir(), '.t3memory', 'models'),
+      T3MEMORY_MODELS_DIR: process.env.T3MEMORY_MODELS_DIR || path.join(os.homedir(), '.t3memory', 'models'),
       HOME: tmpHome,
       USERPROFILE: tmpHome,
       CODEX_HOME: path.join(tmpHome, '.codex'),
