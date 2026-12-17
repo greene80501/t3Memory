@@ -81,6 +81,19 @@ Register `t3memory` globally in T3 Code (either via `t3_mcp_server_update` or Se
 Every model in T3 Code (Antigravity/Gemini, Claude Code, Codex) immediately receives the `t3memory` tools automatically.
 Re-run `npm run install-global` after pulling updates.
 
+## Benchmarks
+
+- `npm run bench` — hermetic synthetic corpus (zero personal data); `-- --assert` fails on Recall@1 or MCP payload-budget regressions (used in CI).
+- `npm run bench:real` — **private** benchmark against your own indexed history. Put queries in
+  `~/.t3memory/bench/queries.json` (never in the repo):
+
+  ```json
+  [{ "cat": "paraphrase", "query": "control my agent from my phone", "expected": "t3code:<full-id>", "alsoAccept": [] }]
+  ```
+
+  Each run appends to `~/.t3memory/bench/history.jsonl` and prints the change in Recall@1/@3 and MRR since the previous run.
+  `--fail-under 0.9` exits non-zero below a threshold.
+
 ## Environment Variables
 
 - `T3MEMORY_HOME` — Override data directory (default: `~/.t3memory`)

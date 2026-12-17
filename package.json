@@ -32,7 +32,8 @@
     "status": "node dist/bin.mjs status",
     "mcp": "node dist/bin.mjs mcp",
     "prepack": "npm run build",
-    "install-global": "node scripts/install-global.mjs"
+    "install-global": "node scripts/install-global.mjs",
+    "bench:real": "node bench/real-history.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

@@ -436,6 +436,26 @@ async function main() {
         2,
       ),
     );
+
+    // --assert: fail (exit 1) on retrieval or payload-budget regressions; used by CI.
+    if (process.argv.includes('--assert')) {
+      const failures = [];
+      const r1 = (r) => Number(String(r.recallAt1).split('/')[0]);
+      if (!ftsIntegrityOk) failures.push('FTS integrity check failed');
+      if (r1(lexicalOnly) < SUITE.length - 1) failures.push(`lexical Recall@1 ${lexicalOnly.recallAt1} < ${SUITE.length - 1}/${SUITE.length}`);
+      if (hybridWithVectors && r1(hybridWithVectors) < SUITE.length) {
+        failures.push(`hybrid Recall@1 ${hybridWithVectors.recallAt1} < ${SUITE.length}/${SUITE.length}`);
+      }
+      for (const c of mcpBench.calls) {
+        if (c.chars > 4500) failures.push(`MCP ${c.label} response ${c.chars} chars > 4500`);
+      }
+      if (failures.length) {
+        console.error(`BENCH ASSERT FAILED:\n  - ${failures.join('\n  - ')}`);
+        process.exitCode = 1;
+      } else {
+        console.error('bench assert: ok');
+      }
+    }
   } finally {
     try {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
