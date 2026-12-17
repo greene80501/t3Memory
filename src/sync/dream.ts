@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { T3MemoryDatabase } from '../db/database.js';
+import { T3MEMORY_INTERNAL_MARKER } from '../shared/internal.js';
+import { containsPotentialSecret, redactSecrets } from '../shared/redact.js';
 import { formatIsoDate, truncate } from '../shared/text.js';
 import type { ConversationRow, MemoryNote } from '../shared/types.js';
 
@@ -168,13 +170,97 @@ export function runLocalDreamConsolidation(db: T3MemoryDatabase): DreamReport {
  *  2. Synthesizes high-signal durable memories (projects, machines, preferences, decisions) into MEMORY.md.
  * Automatically picks an authenticated local CLI (`codex exec --ephemeral`, `claude -p`, or local Ollama).
  */
+const VALID_CATEGORIES = new Set(['preference', 'project', 'machine', 'decision', 'fact', 'workflow']);
+const URL_RE = /https?:\/\/\S+/gi;
+
+function cleanLine(v: unknown, max: number): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.replace(URL_RE, '').replace(/\s+/g, ' ').trim();
+  if (!s || s.length > max) return null;
+  if (/^[\[{]/.test(s) || /```/.test(s)) return null; // nested JSON / markdown leaking through
+  return s;
+}
+
+/**
+ * Validate LLM title/summary rewrites. Only ids that were actually sent are accepted, so a
+ * hallucinated or injected id can never rewrite an unrelated conversation.
+ */
+export function validateCleanItems(
+  parsed: unknown,
+  allowedIds: Iterable<string>,
+): Array<{ id: string; title: string; summary: string }> {
+  if (!Array.isArray(parsed)) return [];
+  const allowed = new Set(allowedIds);
+  const seen = new Set<string>();
+  const out: Array<{ id: string; title: string; summary: string }> = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !allowed.has(r.id) || seen.has(r.id)) continue;
+    const title = cleanLine(r.title, 100);
+    const summary = cleanLine(r.summary, 400);
+    if (!title || title.length < 3 || !summary || summary.length < 10) continue;
+    if (containsPotentialSecret(title) || containsPotentialSecret(summary)) continue;
+    seen.add(r.id);
+    out.push({ id: r.id, title, summary });
+  }
+  return out;
+}
+
+export interface ValidatedMemoryItem {
+  key: string;
+  title: string;
+  content: string;
+  category: MemoryNote['category'];
+  tags: string[];
+}
+
+/** Validate LLM-distilled memories: strict key slugs, bounded lengths, known categories, no secrets. */
+export function validateMemoryItems(parsed: unknown, max = 12): ValidatedMemoryItem[] {
+  if (!Array.isArray(parsed)) return [];
+  const out: ValidatedMemoryItem[] = [];
+  const keys = new Set<string>();
+  for (const item of parsed) {
+    if (out.length >= max) break;
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const key = typeof r.key === 'string' ? r.key.trim().toLowerCase() : '';
+    if (!/^[a-z]+\/[a-z0-9][a-z0-9._-]{1,60}$/.test(key) || keys.has(key)) continue;
+    const title = cleanLine(r.title, 100);
+    const content = cleanLine(r.content, 400);
+    if (!title || !content || content.length < 10) continue;
+    if (containsPotentialSecret(title) || containsPotentialSecret(content)) continue;
+    const category = VALID_CATEGORIES.has(String(r.category)) ? (String(r.category) as MemoryNote['category']) : 'fact';
+    const tags = Array.isArray(r.tags)
+      ? r.tags
+          .filter((t): t is string => typeof t === 'string')
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => /^[a-z0-9._-]{1,30}$/.test(t))
+          .slice(0, 8)
+      : [];
+    keys.add(key);
+    out.push({ key, title, content, category, tags });
+  }
+  return out;
+}
+
+/** Minimum valid distilled memories required before replacing the previous LLM-dream set. */
+const MIN_MEMORY_REPLACEMENT = 3;
+
 export async function runLlmDreamConsolidation(
   db: T3MemoryDatabase,
-  opts?: { backend?: 'auto' | 'codex' | 'claude' | 'ollama'; maxClean?: number },
+  opts?: {
+    backend?: 'auto' | 'codex' | 'claude' | 'ollama';
+    maxClean?: number;
+    /** Test hook / custom backend: receives the prompt, returns raw model text. */
+    invoke?: (prompt: string) => Promise<string>;
+  },
 ): Promise<DreamReport> {
   const localRep = runLocalDreamConsolidation(db);
   const warnings: string[] = [];
-  const candidates = resolveAvailableLlmBackends(opts?.backend ?? 'auto');
+  const candidates: Array<'codex' | 'claude' | 'ollama'> = opts?.invoke
+    ? ['custom' as 'codex']
+    : resolveAvailableLlmBackends(opts?.backend ?? 'auto');
   if (candidates.length === 0) {
     warnings.push('No local LLM backend available (codex/claude/ollama); kept deterministic consolidation.');
     return { ...localRep, warnings };
@@ -184,7 +270,9 @@ export async function runLlmDreamConsolidation(
   const invokeWithFallback = async (prompt: string): Promise<string> => {
     const order = activeBackend ? [activeBackend, ...candidates.filter((c) => c !== activeBackend)] : candidates;
     for (const b of order) {
-      const out = await invokeLocalLlm(b, prompt);
+      // Payloads leave the machine for hosted backends: redact secrets before sending.
+      const safePrompt = redactSecrets(prompt);
+      const out = opts?.invoke ? await opts.invoke(safePrompt) : await invokeLocalLlm(b, safePrompt);
       if (out && !/hit your usage limit|rate limit|not logged in|authentication/i.test(out) && extractJsonArray(out)) {
         activeBackend = b;
         return out;
@@ -219,6 +307,7 @@ export async function runLlmDreamConsolidation(
     });
 
     const cleanPrompt = [
+      T3MEMORY_INTERNAL_MARKER,
       'You are cleaning conversation metadata for a local coding-agent search index.',
       'For each input conversation below, return a clean JSON array (ONLY valid JSON, no markdown fences, no commentary) of objects:',
       '[{"id":"<exact input id>","title":"<clean 4-9 word descriptive title fixing spelling, removing URLs/filler>","summary":"<concise 1-2 sentence summary (max 190 chars) of the actual goal and outcome>"}]',
@@ -230,19 +319,12 @@ export async function runLlmDreamConsolidation(
     const rawResp = await invokeWithFallback(cleanPrompt);
     const parsed = extractJsonArray(rawResp);
     if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (
-          item &&
-          typeof item === 'object' &&
-          typeof (item as Record<string, unknown>).id === 'string' &&
-          typeof (item as Record<string, unknown>).title === 'string' &&
-          typeof (item as Record<string, unknown>).summary === 'string'
-        ) {
-          const it = item as { id: string; title: string; summary: string };
-          if (db.setCleanMetadata(it.id, it.title, it.summary)) {
-            cleanedCount++;
-          }
-        }
+      const valid = validateCleanItems(parsed, needsCleaning.map((c) => c.shortId));
+      if (valid.length < parsed.length) {
+        warnings.push(`Rejected ${parsed.length - valid.length} invalid title/summary rewrite(s).`);
+      }
+      for (const it of valid) {
+        if (db.setCleanMetadata(it.id, it.title, it.summary)) cleanedCount++;
       }
     } else {
       warnings.push('LLM title/summary cleanup skipped (all tried backends unavailable or rate-limited).');
@@ -261,6 +343,7 @@ export async function runLlmDreamConsolidation(
   }));
 
   const profilePrompt = [
+    T3MEMORY_INTERNAL_MARKER,
     'Distill durable long-term memories from this user’s recent coding-agent conversations.',
     'Return ONLY a valid JSON array (no markdown fences, no prose) of 5 to 9 high-signal memory items:',
     '[{"key":"<category/slug>","title":"<short title>","category":"project|machine|preference|decision|workflow|fact","content":"<concise 1-2 sentence durable fact, max 240 chars>","tags":["tag1","tag2"]}]',
@@ -273,30 +356,32 @@ export async function runLlmDreamConsolidation(
   let llmMemCount = 0;
   const memResp = await invokeWithFallback(profilePrompt);
   const memArr = extractJsonArray(memResp);
-  if (Array.isArray(memArr) && memArr.length > 0) {
+  const validMems = validateMemoryItems(memArr);
+  if (memArr && validMems.length < memArr.length) {
+    warnings.push(`Rejected ${memArr.length - validMems.length} invalid distilled memor${memArr.length - validMems.length === 1 ? 'y' : 'ies'}.`);
+  }
+  if (validMems.length >= MIN_MEMORY_REPLACEMENT) {
+    // Only replace the previous LLM-distilled set when the new one is usable: a malformed or
+    // truncated response must never wipe good memories.
     db.deleteMemoriesByTag('llm-dream');
-    const validCats = new Set(['preference', 'project', 'machine', 'decision', 'fact', 'workflow']);
-    for (const item of memArr.slice(0, 12)) {
-      if (!item || typeof item !== 'object') continue;
-      const m = item as Record<string, unknown>;
-      if (typeof m.key !== 'string' || typeof m.title !== 'string' || typeof m.content !== 'string') continue;
-      const cat = validCats.has(String(m.category)) ? (String(m.category) as MemoryNote['category']) : 'fact';
-      const tags = Array.isArray(m.tags) ? m.tags.map(String) : [];
+    for (const m of validMems) {
       const note = db.saveMemory({
         key: m.key,
         title: m.title,
         content: m.content,
-        category: cat,
-        tags: ['llm-dream', ...tags],
+        category: m.category,
+        tags: ['llm-dream', ...m.tags],
       });
       if (!savedKeys.includes(note.key)) savedKeys.push(note.key);
       llmMemCount++;
     }
+  } else if (memArr) {
+    warnings.push(`Kept previous distilled memories (only ${validMems.length} valid item(s) returned).`);
   }
 
   return {
     mode: 'llm',
-    backend: activeBackend ?? candidates[0],
+    backend: opts?.invoke ? 'custom' : (activeBackend ?? candidates[0]),
     memoriesSaved: localRep.memoriesSaved + llmMemCount,
     conversationsCleaned: cleanedCount,
     keys: savedKeys,
@@ -352,6 +437,7 @@ async function invokeLocalLlm(backend: 'codex' | 'claude' | 'ollama', prompt: st
           '-',
         ],
         {
+          cwd: os.tmpdir(),
           input: prompt,
           encoding: 'utf8',
           timeout: 120_000,
@@ -372,7 +458,9 @@ async function invokeLocalLlm(backend: 'codex' | 'claude' | 'ollama', prompt: st
   }
 
   if (backend === 'claude') {
-    const res = spawnSync('claude', ['-p', '--output-format', 'text'], {
+    // No tools, no MCP servers, neutral cwd: the model only transforms the JSON it is given.
+    const res = spawnSync('claude', ['-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config'], {
+      cwd: os.tmpdir(),
       input: prompt,
       encoding: 'utf8',
       timeout: 120_000,

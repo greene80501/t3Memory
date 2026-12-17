@@ -1,6 +1,11 @@
 export { T3MemoryDatabase, buildFtsQuery, openExternalSqliteReadOnly } from './db/database.js';
 export { T3MemoryEngine } from './sync/engine.js';
-export { runLlmDreamConsolidation, runLocalDreamConsolidation } from './sync/dream.js';
+export {
+  runLlmDreamConsolidation,
+  runLocalDreamConsolidation,
+  validateCleanItems,
+  validateMemoryItems,
+} from './sync/dream.js';
 export { createT3MemoryMcpServer, startMcpServer } from './mcp/server.js';
 export { syncCodexDir } from './adapters/codex.js';
 export { syncClaudeDir } from './adapters/claude.js';

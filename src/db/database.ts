@@ -12,6 +12,7 @@ import {
   parseSearchQuery,
 } from '../search/ranking.js';
 import { ensureDataDir, getDbPath, normalizeWorkspacePath } from '../shared/config.js';
+import { isT3MemoryInternalPrompt } from '../shared/internal.js';
 import { redactSecrets } from '../shared/redact.js';
 import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
 import type {
@@ -480,7 +481,40 @@ export class T3MemoryDatabase {
     };
   }
 
+  /**
+   * Remove a conversation and every derived row (messages, both FTS indexes, embedding).
+   * External-content FTS rows must be deleted with the original text before the messages go.
+   */
+  public deleteConversation(id: string): boolean {
+    const exists = this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id);
+    if (!exists) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const del = this.db.prepare("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)");
+      const rows = this.db
+        .prepare('SELECT id, content FROM messages WHERE conversation_id = ? AND is_fts_indexed = 1')
+        .all(id) as Array<{ id: number; content: string }>;
+      for (const r of rows) del.run(r.id, r.content);
+      this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM embeddings WHERE conversation_id = ?').run(id);
+      this.db.prepare('UPDATE conversations SET mirror_of = NULL WHERE mirror_of = ?').run(id);
+      this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.vocabCache = null;
+    this.embeddingCache = null;
+    return true;
+  }
+
   public upsertConversations(convs: ImportedConversation[]): number {
+    // Never index t3Memory's own LLM jobs that an agent CLI logged as a session.
+    const internal = convs.filter((c) => isT3MemoryInternalPrompt(c.messages.find((m) => m.role === 'user')?.content));
+    for (const c of internal) this.deleteConversation(c.id);
+    if (internal.length > 0) convs = convs.filter((c) => !internal.includes(c));
     if (convs.length === 0) return 0;
 
     const getClean = this.db.prepare('SELECT clean_title, clean_summary FROM conversations WHERE id = ?');
