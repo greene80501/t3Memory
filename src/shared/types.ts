@@ -147,6 +147,8 @@ export interface T3MemoryConfig {
   freshCheckMinIntervalMs: number;
   /** Re-rank top search results with a local cross-encoder (default false). */
   rerank: boolean;
+  /** Always invoke ONNX vector search even when lexical FTS5 already has a decisive match (default false). */
+  alwaysVectorSearch: boolean;
   /** Hours between automatic memory maintenance passes in the MCP server (default 24, 0 = off). */
   autoMaintainHours: number;
 }

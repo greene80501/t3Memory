@@ -258,3 +258,35 @@ export function countTermCoverage(queryTerms: string[], text: string, allowFuzzy
   }
   return hits;
 }
+
+/**
+ * Decide whether lexical FTS5 + fuzzy + concept search already found a decisive winner,
+ * allowing hybrid search to skip loading/invoking the ONNX embedder on straightforward lookups.
+ */
+export function isLexicalResultDecisive(
+  query: string,
+  hits: Array<{
+    score: number;
+    conversation: { title: string; cleanTitle?: string | null; summary: string; cleanSummary?: string | null };
+    snippets?: Array<{ snippet: string }>;
+  }>,
+): boolean {
+  if (hits.length === 0) return false;
+  const parsed = parseSearchQuery(query);
+  if (parsed.terms.length === 0) return false;
+
+  const top = hits[0];
+  if (top.score < 7.0) return false;
+
+  const secondScore = hits[1]?.score ?? 0;
+  const marginRatio = secondScore > 0 ? top.score / secondScore : 99;
+  if (marginRatio < 1.4) return false;
+
+  const evidence = [
+    top.conversation.cleanTitle || top.conversation.title,
+    top.conversation.cleanSummary || top.conversation.summary,
+    top.snippets?.[0]?.snippet || '',
+  ].join(' ');
+  const covRatio = countTermCoverage(parsed.terms, evidence) / parsed.terms.length;
+  return covRatio >= 0.65;
+}

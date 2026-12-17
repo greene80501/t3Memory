@@ -14,6 +14,7 @@ import {
   type EmbedSyncReport,
 } from '../search/embeddings.js';
 import { rerankHits } from '../search/rerank.js';
+import { isLexicalResultDecisive } from '../search/ranking.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
 import { maybeRunMemoryMaintenance } from './maintenance.js';
 import { computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
@@ -193,31 +194,43 @@ export class T3MemoryEngine {
   }
 
   /**
-   * Hybrid search: automatically adds local ONNX vector cosine similarity into RRF
-   * whenever embeddings are populated in the database.
+   * Hybrid search: runs fast lexical FTS5 + fuzzy + concept ranking first and skips ONNX
+   * embedding when lexical already has a decisive winner (unless `forceVectors` or
+   * `config.alwaysVectorSearch` is set), preserving full recall while cutting CPU/RAM.
    */
   public async searchHybrid(
-    opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean; rerank?: boolean },
+    opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean; forceVectors?: boolean; rerank?: boolean },
   ): Promise<SearchHit[]> {
     const rerank = opts.rerank ?? loadConfig().rerank;
     if (rerank && opts.query.trim()) {
       const limit = opts.limit ?? 6;
-      // Re-rank a wider candidate pool, then cut back to the requested size.
-      const pool = await this.searchHybridRaw({ ...opts, limit: Math.max(limit, 10) });
+      const pool = await this.searchHybridRaw({ ...opts, limit: Math.max(limit, 10), forceVectors: true });
       return (await rerankHits(opts.query, pool)).slice(0, limit);
     }
     return this.searchHybridRaw(opts);
   }
 
-  private async searchHybridRaw(opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean }): Promise<SearchHit[]> {
-    let queryVector: Float32Array | null = null;
-    if (
+  private async searchHybridRaw(
+    opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean; forceVectors?: boolean },
+  ): Promise<SearchHit[]> {
+    const canVector =
       opts.useVectors !== false &&
       opts.query.trim().length >= 3 &&
-      this.db.getEmbeddingCount() > 0
-    ) {
-      queryVector = await embedQuery(opts.query);
+      this.db.getEmbeddingCount() > 0;
+
+    if (!canVector) {
+      return this.db.searchConversations({ ...opts, queryVector: null });
     }
+
+    const alwaysVec = opts.forceVectors || loadConfig().alwaysVectorSearch;
+    if (!alwaysVec) {
+      const lexicalHits = this.db.searchConversations({ ...opts, queryVector: null });
+      if (isLexicalResultDecisive(opts.query, lexicalHits)) {
+        return lexicalHits;
+      }
+    }
+
+    const queryVector = await embedQuery(opts.query);
     return this.db.searchConversations({ ...opts, queryVector });
   }
 
