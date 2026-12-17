@@ -24,14 +24,6 @@
   <a href="#cli-reference">CLI</a>
 </p>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/hero-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/hero-light.png" />
-    <img src="./assets/hero-light.png" width="100%" alt="T3 Code desktop recalling a past Codex thread via t3Memory MCP alongside the t3Memory local browser UI" />
-  </picture>
-</p>
-
 > **Unofficial community project:** `t3Memory` is an independent, open-source MCP companion built to work alongside [T3 Code](https://github.com/pingdotgg/t3code) and other MCP coding agents. It is **not** affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
 Switch between **T3 Code**, **Codex**, **Claude Code**, **Antigravity**, **Cursor**, **OpenCode**, **Windsurf**, **Gemini CLI**, **Cline**, **Roo Code**, **Aider**, and **Continue** without ever re-explaining your setup, decisions, or last week's bug fix.
