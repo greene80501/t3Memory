@@ -59,14 +59,27 @@ node dist/bin.mjs import markdown-dir /path/to/notes --label vault
 node dist/bin.mjs setup-rules
 ```
 
+## Install
+
+Install a self-contained global copy, so the MCP server never depends on your working tree:
+
+```bash
+npm install
+npm run install-global   # packs the repo and runs `npm install -g <tarball>` (a copy, not a symlink)
+t3memory --version
+```
+
+The script prints the exact MCP `command` and `args` to register.
+
 ## T3 Code MCP Setup
 
 Register `t3memory` globally in T3 Code (either via `t3_mcp_server_update` or Settings → MCP Servers):
 
 - **Command:** `node` (e.g. `C:\Program Files\nodejs\node.exe`)
-- **Args:** `["<path-to-repo>/dist/bin.mjs", "mcp"]`
+- **Args:** `["<npm global prefix>/node_modules/t3memory/dist/bin.mjs", "mcp"]` (printed by `npm run install-global`)
 
 Every model in T3 Code (Antigravity/Gemini, Claude Code, Codex) immediately receives the `t3memory` tools automatically.
+Re-run `npm run install-global` after pulling updates.
 
 ## Environment Variables
 

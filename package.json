@@ -30,7 +30,9 @@
     "sync": "node dist/bin.mjs sync",
     "dream": "node dist/bin.mjs dream",
     "status": "node dist/bin.mjs status",
-    "mcp": "node dist/bin.mjs mcp"
+    "mcp": "node dist/bin.mjs mcp",
+    "prepack": "npm run build",
+    "install-global": "node scripts/install-global.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",
@@ -41,5 +43,10 @@
     "@types/node": "^22.15.0",
     "esbuild": "^0.25.4",
     "typescript": "^5.8.3"
-  }
+  },
+  "files": [
+    "dist/*.mjs",
+    "README.md",
+    "LICENSE"
+  ]
 }
