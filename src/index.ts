@@ -32,6 +32,7 @@ export {
   runInit,
   runUninstall,
 } from './cli/lifecycle.js';
+export * from './cli/installer.js';
 export { startWebUiServer } from './web/server.js';
 export * from './shared/text.js';
 export * from './sync/fingerprint.js';

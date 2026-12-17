@@ -55,35 +55,37 @@ const INDEX_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>t3Memory — Local History & Memory Browser</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%2309090B'/%3E%3Crect x='22' y='24' width='84' height='80' rx='14' fill='none' stroke='%23FAFAFA' stroke-width='7'/%3E%3Ccircle cx='36' cy='35' r='4.5' fill='%2334D399'/%3E%3Ccircle cx='64' cy='75' r='7' fill='%2334D399'/%3E%3C/svg%3E" />
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --panel2:#1c2128; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --danger:#f85149; --ok:#3fb950; }
+  :root { --bg:#09090b; --panel:#111114; --panel2:#18181b; --border:#27272a; --text:#fafafa; --muted:#a1a1aa; --accent:#34d399; --danger:#f87171; --ok:#34d399; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
-  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--panel); }
-  header h1 { margin:0; font-size:16px; font-weight:600; }
-  header .pill { font-size:12px; color:var(--muted); padding:2px 8px; border:1px solid var(--border); border-radius:999px; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--panel); }
+  header h1 { margin:0; font-size:15px; font-weight:600; letter-spacing:-0.01em; }
+  header .pill { font-size:12px; color:var(--muted); padding:2px 9px; border:1px solid var(--border); border-radius:999px; }
   header .spacer { flex:1; }
-  button { background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
+  button { background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 12px; cursor:pointer; font-size:13px; transition:border-color 0.15s; }
   button:hover { border-color:var(--accent); }
-  button.primary { background:#1f6feb; border-color:#388bfd; }
-  button.danger { color:var(--danger); border-color:#6e2b2b; }
-  button.active { background:#1f6feb; border-color:#388bfd; }
+  button.primary { background:#059669; border-color:#10b981; color:#ffffff; font-weight:500; }
+  button.danger { color:var(--danger); border-color:#5c2424; }
+  button.active { background:#059669; border-color:#10b981; color:#ffffff; font-weight:500; }
   main { flex:1; display:grid; grid-template-columns: 380px 1fr; min-height:0; }
   aside { border-right:1px solid var(--border); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
   .controls { padding:10px; border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:8px; }
   input, select, textarea { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 10px; font-size:13px; font-family:inherit; width:100%; }
+  input:focus, select:focus, textarea:focus { outline:none; border-color:var(--accent); }
   .row { display:flex; gap:6px; }
   .list { flex:1; overflow:auto; }
   .item { padding:10px 12px; border-bottom:1px solid var(--border); cursor:pointer; }
   .item:hover, .item.sel { background:var(--panel2); }
   .item .title { font-weight:600; font-size:13px; margin-bottom:4px; line-height:1.3; }
   .item .meta { font-size:11px; color:var(--muted); display:flex; gap:8px; flex-wrap:wrap; }
-  .item .sum { font-size:12px; color:#b1bac4; margin-top:4px; line-height:1.35; }
-  .badge { font-size:10px; padding:1px 6px; border-radius:4px; background:#21262d; border:1px solid var(--border); color:#79c0ff; }
+  .item .sum { font-size:12px; color:#d4d4d8; margin-top:4px; line-height:1.35; }
+  .badge { font-size:10px; padding:1px 6px; border-radius:4px; background:#052e23; border:1px solid #065f46; color:#34d399; }
   section.detail { overflow:auto; padding:18px 24px; }
   .empty { color:var(--muted); padding:40px 20px; text-align:center; }
   .msg { margin:12px 0; padding:12px 14px; border-radius:8px; border:1px solid var(--border); }
-  .msg.user { background:#132338; border-color:#264973; }
+  .msg.user { background:#0d211b; border-color:#115e46; }
   .msg.assistant { background:var(--panel); }
   .msg .mhead { font-size:11px; color:var(--muted); margin-bottom:6px; display:flex; justify-content:space-between; }
   .msg pre { margin:0; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace, Consolas, monospace; font-size:12.5px; line-height:1.5; }
@@ -95,6 +97,14 @@ const INDEX_HTML = `<!doctype html>
 </head>
 <body>
 <header>
+  <svg width="24" height="24" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+    <rect width="128" height="128" rx="28" fill="#09090B" stroke="#27272A" stroke-width="4"/>
+    <rect x="22" y="24" width="84" height="80" rx="14" stroke="#FAFAFA" stroke-width="7"/>
+    <line x1="25" y1="46" x2="103" y2="46" stroke="#FAFAFA" stroke-width="5.5"/>
+    <circle cx="36" cy="35" r="4.5" fill="#34D399"/>
+    <rect x="46" y="31.5" width="26" height="7" rx="3.5" fill="#FAFAFA"/>
+    <circle cx="64" cy="75" r="7" fill="#34D399"/>
+  </svg>
   <h1>t3Memory</h1>
   <span class="pill" id="statsPill">Loading…</span>
   <div class="spacer"></div>

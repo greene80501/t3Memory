@@ -1,5 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  ALL_MCP_CLIENTS,
+  ALL_SKILL_TARGETS,
+  getSkillStatus,
+  installSkills,
+  setupMcpClients,
+  type McpClientName,
+  type SkillTargetName,
+} from './installer.js';
 import { formatCleanupReport, formatDoctorReport, runCleanup, runDoctor, runInit, runUninstall } from './lifecycle.js';
 import { T3MemoryDatabase } from '../db/database.js';
 import { describeEmbedderStatus } from '../search/embeddings.js';
@@ -145,8 +154,12 @@ COMMANDS
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
   setup-hooks [--remove]               Install a Claude Code SessionStart hook that injects the briefing
   setup-rules [--remove]               Install (or remove) global t3Memory instructions for Claude Code, Codex, and Antigravity
-  init [--no-embed] [--no-rules] [--no-hooks]
-                                       One-command onboarding: detect agents, sync, embed, install rules/hooks, print MCP configs
+  setup [--t3 | --agents t3code,claude,codex,antigravity,opencode,cursor|all|detected] [--skill] [--uninstall]
+                                       Auto-configure t3memory MCP server in T3 Code and detected coding agents
+  skill [status|install|uninstall] [--targets agents,claude,codex,opencode|all|detected]
+                                       Install, check, or remove the bundled t3memory Agent Skill
+  init [--no-embed] [--no-mcp] [--no-rules] [--no-skill] [--no-hooks]
+                                       One-command onboarding: detect agents, sync, embed, wire MCP + rules/skill/hooks
   doctor [--json]                      Verify Node, SQLite/FTS5, embeddings, detected agents, rules, and config health
   uninstall [--purge]                  Remove installed rules & hooks (--purge also deletes ~/.t3memory)
   ui [--port 3737] [--host 127.0.0.1]  Launch a local web UI to browse/search history and manage memories
@@ -247,10 +260,78 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === 'setup') {
+    const uninstall = Boolean(flags.uninstall);
+    let clients: McpClientName[] | 'detected' | 'all' = 'detected';
+    if (flags.t3) {
+      clients = ['t3code'];
+    } else if (typeof flags.agents === 'string') {
+      const raw = flags.agents.trim().toLowerCase();
+      if (raw === 'all' || raw === 'detected') {
+        clients = raw;
+      } else {
+        clients = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s): s is McpClientName => (ALL_MCP_CLIENTS as string[]).includes(s));
+      }
+    }
+    const results = setupMcpClients({ clients, uninstall });
+    for (const r of results) {
+      if (r.status === 'skipped') continue;
+      console.log(`  [${r.status.padEnd(9)}] (${r.client}) ${r.filePath}${r.detail ? ` — ${r.detail}` : ''}`);
+    }
+    if (flags.skill) {
+      const sRes = installSkills({ targets: uninstall ? 'all' : 'detected', uninstall });
+      for (const s of sRes) {
+        if (s.status === 'skipped') continue;
+        console.log(`  [${s.status.padEnd(9)}] (skill:${s.target}) ${s.filePath}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === 'skill') {
+    const sub = positionals[0] ?? 'status';
+    let targets: SkillTargetName[] | 'detected' | 'all' = 'detected';
+    if (typeof flags.targets === 'string') {
+      const raw = flags.targets.trim().toLowerCase();
+      if (raw === 'all' || raw === 'detected') {
+        targets = raw;
+      } else {
+        targets = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s): s is SkillTargetName => (ALL_SKILL_TARGETS as string[]).includes(s));
+      }
+    }
+    if (sub === 'status') {
+      for (const s of getSkillStatus()) {
+        const tag = s.installed ? '[INSTALLED]' : s.detected ? '[  -  ]    ' : '[not found]';
+        console.log(`  ${tag} ${s.target.padEnd(10)} ${s.filePath}`);
+      }
+      return;
+    }
+    if (sub === 'install' || sub === 'uninstall') {
+      const uninstall = sub === 'uninstall';
+      const res = installSkills({ targets: uninstall && !flags.targets ? 'all' : targets, uninstall });
+      for (const r of res) {
+        if (r.status === 'skipped') continue;
+        console.log(`  [${r.status.padEnd(9)}] (${r.target}) ${r.filePath}`);
+      }
+      return;
+    }
+    console.error('Usage: t3memory skill [status|install|uninstall] [--targets agents,claude,codex,opencode|all|detected]');
+    process.exitCode = 1;
+    return;
+  }
+
   if (cmd === 'init') {
     const out = await runInit({
       noEmbed: Boolean(flags['no-embed']),
+      noMcp: Boolean(flags['no-mcp']),
       noRules: Boolean(flags['no-rules']),
+      noSkill: Boolean(flags['no-skill']),
       noHooks: Boolean(flags['no-hooks']),
       installClaudeHook: () => installClaudeSessionHook(false),
     });

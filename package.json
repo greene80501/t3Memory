@@ -72,6 +72,8 @@
   },
   "files": [
     "dist/*.mjs",
+    "assets/icon.svg",
+    "skills/t3memory/SKILL.md",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

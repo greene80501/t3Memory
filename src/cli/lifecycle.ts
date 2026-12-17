@@ -17,6 +17,7 @@ import {
 } from '../shared/config.js';
 import { discoverRuleTargets, hasInstalledRule, installGlobalRules } from '../shared/rules.js';
 import { isVaultEncrypted } from '../shared/vault.js';
+import { getMcpInstallStatus, getSkillStatus, installSkills, setupMcpClients } from './installer.js';
 import { T3MemoryEngine } from '../sync/engine.js';
 
 export interface DetectedAgent {
@@ -132,6 +133,37 @@ export function runDoctor(opts?: { claudeHookInstalled?: boolean }): DoctorRepor
     });
   }
 
+  const mcpStatus = getMcpInstallStatus();
+  const detectedMcp = mcpStatus.filter((m) => m.detected);
+  const configuredMcp = detectedMcp.filter((m) => m.configured && m.enabled && !m.stalePath);
+  const staleMcp = detectedMcp.filter((m) => m.stalePath);
+  checks.push({
+    name: 'mcp',
+    status:
+      staleMcp.length > 0
+        ? 'warn'
+        : detectedMcp.length === 0 || configuredMcp.length > 0
+          ? 'ok'
+          : 'warn',
+    detail:
+      staleMcp.length > 0
+        ? `stale binary path in ${staleMcp.map((s) => s.client).join(', ')} (run "t3memory setup")`
+        : configuredMcp.length > 0
+          ? `configured in ${configuredMcp.length}/${detectedMcp.length} detected agent(s): ${configuredMcp.map((m) => m.client).join(', ')}`
+          : `not registered in any detected agent yet (run "t3memory setup")`,
+  });
+
+  const skillStatus = getSkillStatus();
+  const installedSkills = skillStatus.filter((s) => s.installed);
+  checks.push({
+    name: 'skill',
+    status: 'ok',
+    detail:
+      installedSkills.length > 0
+        ? `installed in ${installedSkills.map((s) => s.target).join(', ')}`
+        : 'not installed (optional; run "t3memory skill install")',
+  });
+
   const cfg = loadConfig();
   checks.push({
     name: 'config',
@@ -198,6 +230,8 @@ export async function runInit(opts: {
   noEmbed?: boolean;
   noRules?: boolean;
   noHooks?: boolean;
+  noMcp?: boolean;
+  noSkill?: boolean;
   installClaudeHook?: () => 'updated' | 'removed' | 'unchanged';
 }): Promise<string> {
   const lines: string[] = [`Initializing t3Memory v${APP_VERSION}...`];
@@ -223,10 +257,31 @@ export async function runInit(opts: {
     db.close();
   }
 
+  if (!opts.noMcp) {
+    const mcpRes = setupMcpClients({ clients: 'detected' });
+    const wired = mcpRes.filter((r) => r.status === 'updated' || r.status === 'unchanged');
+    const updated = mcpRes.filter((r) => r.status === 'updated').length;
+    if (wired.length > 0) {
+      lines.push(
+        `MCP servers: ${updated} updated, ${wired.length - updated} unchanged (${wired.map((r) => r.client).join(', ')}).`,
+      );
+    } else {
+      lines.push('MCP servers: no supported agent configs detected yet — see snippets below.');
+    }
+  }
+
   if (!opts.noRules) {
     const ruleRes = installGlobalRules(false);
     const updated = ruleRes.filter((r) => r.status === 'updated').length;
     lines.push(`Global rules: ${updated} updated, ${ruleRes.length - updated} unchanged across ${ruleRes.length} target(s).`);
+  }
+
+  if (!opts.noSkill) {
+    const skillRes = installSkills({ targets: 'detected' });
+    const active = skillRes.filter((r) => r.status === 'installed' || r.status === 'unchanged');
+    if (active.length > 0) {
+      lines.push(`Agent skill: ready in ${active.map((r) => r.target).join(', ')}.`);
+    }
   }
 
   if (!opts.noHooks && opts.installClaudeHook && fs.existsSync(path.join(getHomeDir(), '.claude'))) {
@@ -243,6 +298,12 @@ export function runUninstall(opts: {
   removeClaudeHook?: () => 'updated' | 'removed' | 'unchanged';
 }): string {
   const lines: string[] = [];
+  for (const m of setupMcpClients({ clients: 'detected', uninstall: true })) {
+    if (m.status === 'removed') lines.push(`  [removed] mcp (${m.client}) ${m.filePath}`);
+  }
+  for (const s of installSkills({ targets: 'all', uninstall: true })) {
+    if (s.status === 'removed') lines.push(`  [removed] skill (${s.target}) ${s.filePath}`);
+  }
   const ruleRes = installGlobalRules(true);
   for (const r of ruleRes) {
     if (r.status === 'removed') lines.push(`  [removed] rule (${r.agent}) ${r.filePath}`);
