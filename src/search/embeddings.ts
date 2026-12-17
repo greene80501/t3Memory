@@ -125,6 +125,53 @@ export function buildConversationEmbedText(db: T3MemoryDatabase, conv: Conversat
   return truncate(parts.join('\n'), 1500);
 }
 
+/** Threads longer than this many dialogue messages also get per-window chunk vectors. */
+export const CHUNK_MIN_MESSAGES = 25;
+const CHUNK_TARGET_MESSAGES = 6;
+const MAX_CHUNKS_PER_CONVERSATION = 200;
+
+export interface ConversationChunk {
+  startOrdinal: number;
+  endOrdinal: number;
+  text: string;
+}
+
+/**
+ * Split a long conversation into consecutive dialogue windows. Window size grows for mega-threads
+ * so no conversation produces more than MAX_CHUNKS_PER_CONVERSATION vectors.
+ */
+export function buildConversationChunks(
+  dialogue: Array<{ ordinal: number; role: string; content: string }>,
+): ConversationChunk[] {
+  if (dialogue.length <= CHUNK_MIN_MESSAGES) return [];
+  const size = Math.max(CHUNK_TARGET_MESSAGES, Math.ceil(dialogue.length / MAX_CHUNKS_PER_CONVERSATION));
+  const perMsg = Math.max(120, Math.floor(1500 / size));
+  const chunks: ConversationChunk[] = [];
+  for (let i = 0; i < dialogue.length; i += size) {
+    const win = dialogue.slice(i, i + size);
+    const text = win
+      .map((m) => `${m.role === 'user' ? 'U' : 'A'}: ${truncate(m.content.replace(/\s+/g, ' '), perMsg)}`)
+      .join('\n');
+    chunks.push({ startOrdinal: win[0].ordinal, endOrdinal: win[win.length - 1].ordinal, text: truncate(text, 1600) });
+  }
+  return chunks;
+}
+
+/** Semantic fallback for read({focus}): start ordinal of the best-matching window, if any. */
+export async function findSemanticFocusOrdinal(
+  db: T3MemoryDatabase,
+  conversationId: string,
+  focus: string,
+): Promise<number | null> {
+  if (!getEmbedderStatus().available) return null;
+  const conv = db.getConversation(conversationId);
+  if (!conv) return null;
+  const q = await embedQuery(focus);
+  if (!q) return null;
+  const best = db.bestChunkMatches(q, conv.id).get(conv.id);
+  return best && best.sim >= 0.45 ? best.startOrdinal : null;
+}
+
 export function hashEmbedText(text: string): string {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 }
@@ -134,6 +181,8 @@ export interface EmbedSyncReport {
   totalEligible: number;
   embedded: number;
   skipped: number;
+  /** Chunk vectors (re)computed for long threads in this pass. */
+  chunksEmbedded: number;
   durationMs: number;
   error?: string;
 }
@@ -155,6 +204,7 @@ export async function syncConversationEmbeddings(
       totalEligible: 0,
       embedded: 0,
       skipped: 0,
+      chunksEmbedded: 0,
       durationMs: Date.now() - started,
       error: loadFailedReason || 'Local embedder disabled or unavailable',
     };
@@ -169,18 +219,40 @@ export async function syncConversationEmbeddings(
   const existingHashes = db.getEmbeddingHashes(model);
   let embedded = 0;
   let skipped = 0;
+  let chunksEmbedded = 0;
 
   for (const conv of convs) {
     const text = buildConversationEmbedText(db, conv);
     const hash = hashEmbedText(text);
     if (!opts?.force && existingHashes.get(conv.id) === hash) {
       skipped++;
-      continue;
+    } else {
+      const out = await ext(text, { pooling: 'mean', normalize: true });
+      db.saveEmbedding(conv.id, model, hash, new Float32Array(out.data));
+      embedded++;
     }
-    const out = await ext(text, { pooling: 'mean', normalize: true });
-    const vec = new Float32Array(out.data);
-    db.saveEmbedding(conv.id, model, hash, vec);
-    embedded++;
+
+    if (conv.messageCount > CHUNK_MIN_MESSAGES) {
+      const chunks = buildConversationChunks(db.getDialogue(conv.id));
+      const hashes = chunks.map((c) => hashEmbedText(c.text));
+      const prev = db.getChunkHashes(conv.id, model);
+      if (!opts?.force && prev.length === hashes.length && prev.every((h, i) => h === hashes[i])) continue;
+      // Re-embed only windows whose text changed (appending to a thread touches the last window).
+      const reuse = new Map(prev.map((h, i) => [h, i]));
+      const prevVecs = reuse.size > 0 && !opts?.force ? db.getChunkVectors(conv.id) : [];
+      const saved: Array<{ startOrdinal: number; endOrdinal: number; textHash: string; vector: Float32Array }> = [];
+      for (let i = 0; i < chunks.length; i++) {
+        const idx = reuse.get(hashes[i]);
+        let vec = idx !== undefined ? prevVecs[idx] : undefined;
+        if (!vec) {
+          const out = await ext(chunks[i].text, { pooling: 'mean', normalize: true });
+          vec = new Float32Array(out.data);
+          chunksEmbedded++;
+        }
+        saved.push({ startOrdinal: chunks[i].startOrdinal, endOrdinal: chunks[i].endOrdinal, textHash: hashes[i], vector: vec });
+      }
+      db.saveChunkEmbeddings(conv.id, model, saved);
+    }
   }
 
   return {
@@ -188,6 +260,7 @@ export async function syncConversationEmbeddings(
     totalEligible: convs.length,
     embedded,
     skipped,
+    chunksEmbedded,
     durationMs: Date.now() - started,
   };
 }

@@ -272,15 +272,20 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       );
       const totalBudget = explicitLarge ? 18000 : 4100;
 
+      let around = args.around;
+      if (around === undefined && args.focus?.trim() && args.mode !== 'outline') {
+        around = (await engine.resolveFocusOrdinal(convId, args.focus)) ?? undefined;
+      }
+
       const res = engine.db.readConversation({
         conversationId: convId,
         mode: args.mode ?? 'messages',
         turnLimit: args.turnLimit ?? (args.mode === 'outline' ? 24 : 6),
         offset: args.offset ?? 0,
         fromEnd: args.fromEnd ?? false,
-        around: args.around,
+        around,
         window: args.window,
-        focus: args.focus,
+        focus: around === undefined ? args.focus : undefined,
         maxCharsPerMessage: args.maxCharsPerMessage ?? 1000,
         includeTools: false,
       });
@@ -425,7 +430,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
           `t3Memory v${APP_VERSION}`,
           `DB: ${engine.db.dbPath}`,
           `Mirror: ${getMemoryMarkdownPath()}`,
-          `Readable: ${stats.withBody} (catalog-only: ${stats.catalogOnly}) | Messages: ${stats.messages} | Vectors: ${stats.embeddings} — ${describeEmbedderStatus()} | Memories: ${stats.memories}`,
+          `Readable: ${stats.withBody} (catalog-only: ${stats.catalogOnly}) | Messages: ${stats.messages} | Vectors: ${stats.embeddings} (+${engine.db.getChunkCount()} chunks) — ${describeEmbedderStatus()} | Memories: ${stats.memories}`,
           ...Object.entries(stats.bySource).map(
             ([src, info]) => `  - ${src}: ${info.withBody}/${info.total} (${formatIsoDate(info.latestAt)})`,
           ),

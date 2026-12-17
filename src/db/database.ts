@@ -63,6 +63,12 @@ export interface ReadOptions {
   includeTools?: boolean;
 }
 
+interface ChunkVector {
+  startOrdinal: number;
+  endOrdinal: number;
+  vector: Float32Array;
+}
+
 export interface OutlineEntry {
   ordinal: number;
   createdAt: number;
@@ -132,6 +138,7 @@ export class T3MemoryDatabase {
   private readonly db: DatabaseSync;
   private vocabCache: Set<string> | null = null;
   private embeddingCache: Map<string, Float32Array> | null = null;
+  private chunkCache: Map<string, ChunkVector[]> | null = null;
 
   constructor(dbPath?: string) {
     if (!dbPath) {
@@ -251,6 +258,17 @@ export class T3MemoryDatabase {
         text_hash TEXT NOT NULL,
         vector BLOB NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS chunk_embeddings (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        chunk_index INTEGER NOT NULL,
+        start_ordinal INTEGER NOT NULL,
+        end_ordinal INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        text_hash TEXT NOT NULL,
+        vector BLOB NOT NULL,
+        PRIMARY KEY (conversation_id, chunk_index)
       );
 
       CREATE TABLE IF NOT EXISTS meta_kv (
@@ -507,6 +525,7 @@ export class T3MemoryDatabase {
     }
     this.vocabCache = null;
     this.embeddingCache = null;
+    this.chunkCache = null;
     return true;
   }
 
@@ -743,6 +762,113 @@ export class T3MemoryDatabase {
     const map = new Map<string, string>();
     for (const r of rows) map.set(String(r.conversation_id), String(r.text_hash));
     return map;
+  }
+
+  /** Ordered chunk text hashes for a conversation (used to skip unchanged chunk sets). */
+  public getChunkHashes(conversationId: string, model: string): string[] {
+    const rows = this.db
+      .prepare('SELECT text_hash FROM chunk_embeddings WHERE conversation_id = ? AND model = ? ORDER BY chunk_index ASC')
+      .all(conversationId, model) as Array<{ text_hash: string }>;
+    return rows.map((r) => String(r.text_hash));
+  }
+
+  /** Replace all chunk vectors of a conversation atomically. */
+  public saveChunkEmbeddings(
+    conversationId: string,
+    model: string,
+    chunks: Array<{ startOrdinal: number; endOrdinal: number; textHash: string; vector: Float32Array }>,
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM chunk_embeddings WHERE conversation_id = ?').run(conversationId);
+      const ins = this.db.prepare(
+        `INSERT INTO chunk_embeddings (conversation_id, chunk_index, start_ordinal, end_ordinal, model, text_hash, vector)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      chunks.forEach((c, i) => {
+        ins.run(
+          conversationId,
+          i,
+          c.startOrdinal,
+          c.endOrdinal,
+          model,
+          c.textHash,
+          new Uint8Array(c.vector.buffer, c.vector.byteOffset, c.vector.byteLength),
+        );
+      });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.chunkCache = null;
+  }
+
+  /** Stored chunk vectors of one conversation, in chunk order. */
+  public getChunkVectors(conversationId: string): Float32Array[] {
+    const rows = this.db
+      .prepare('SELECT vector FROM chunk_embeddings WHERE conversation_id = ? ORDER BY chunk_index ASC')
+      .all(conversationId) as Array<{ vector: Uint8Array }>;
+    return rows.map((r) => {
+      const copy = new Uint8Array(r.vector.byteLength);
+      copy.set(r.vector);
+      return new Float32Array(copy.buffer, 0, copy.byteLength / 4);
+    });
+  }
+
+  public getChunkCount(): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS cnt FROM chunk_embeddings').get() as { cnt: number };
+    return Number(r?.cnt ?? 0);
+  }
+
+  private getChunksInMemory(): Map<string, ChunkVector[]> {
+    if (this.chunkCache) return this.chunkCache;
+    const map = new Map<string, ChunkVector[]>();
+    const rows = this.db
+      .prepare('SELECT conversation_id, start_ordinal, end_ordinal, vector FROM chunk_embeddings ORDER BY conversation_id, chunk_index')
+      .all() as Array<{ conversation_id: string; start_ordinal: number; end_ordinal: number; vector: Uint8Array }>;
+    for (const r of rows) {
+      const copy = new Uint8Array(r.vector.byteLength);
+      copy.set(r.vector);
+      const list = map.get(String(r.conversation_id)) ?? [];
+      list.push({
+        startOrdinal: Number(r.start_ordinal),
+        endOrdinal: Number(r.end_ordinal),
+        vector: new Float32Array(copy.buffer, 0, copy.byteLength / 4),
+      });
+      map.set(String(r.conversation_id), list);
+    }
+    this.chunkCache = map;
+    return map;
+  }
+
+  /** Best-matching chunk per conversation for a query vector (max cosine). */
+  public bestChunkMatches(queryVector: Float32Array, conversationId?: string): Map<string, { sim: number; startOrdinal: number }> {
+    const out = new Map<string, { sim: number; startOrdinal: number }>();
+    const chunks = this.getChunksInMemory();
+    const entries = conversationId ? [[conversationId, chunks.get(conversationId) ?? []] as const] : chunks.entries();
+    for (const [cid, list] of entries) {
+      let best: { sim: number; startOrdinal: number } | null = null;
+      for (const c of list) {
+        if (c.vector.length !== queryVector.length) continue;
+        const sim = dotProduct(queryVector, c.vector);
+        if (!best || sim > best.sim) best = { sim, startOrdinal: c.startOrdinal };
+      }
+      if (best) out.set(cid, best);
+    }
+    return out;
+  }
+
+  /** user/assistant messages in order, for chunking. */
+  public getDialogue(conversationId: string): Array<{ ordinal: number; role: string; content: string }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT ordinal, role, content FROM messages
+           WHERE conversation_id = ? AND role IN ('user', 'assistant') ORDER BY ordinal ASC`,
+        )
+        .all(conversationId) as Array<{ ordinal: number; role: string; content: string }>
+    ).map((r) => ({ ordinal: Number(r.ordinal), role: String(r.role), content: String(r.content) }));
   }
 
   public getEmbeddingCount(): number {
@@ -1152,8 +1278,19 @@ export class T3MemoryDatabase {
 
     // Channel 5: Local ONNX Vector Cosine Similarity (<0.2ms in RAM when queryVector is provided!)
     const vectorSims = new Map<string, number>();
+    const chunkHits = new Map<string, { sim: number; startOrdinal: number }>();
     if (opts.queryVector) {
       const embMap = this.getEmbeddingsInMemory();
+      // Channel 6: long-thread chunk windows, so a topic buried mid-thread still matches. Kept as its own,
+      // weaker channel (max-over-many-chunks is noisier than one conversation vector).
+      const chunkRanked = [...this.bestChunkMatches(opts.queryVector)]
+        .filter(([, m]) => m.sim >= 0.55)
+        .sort((a, b) => b[1].sim - a[1].sim)
+        .slice(0, 10);
+      chunkRanked.forEach(([cid, m], idx) => {
+        chunkHits.set(cid, m);
+        addRrf(cid, idx, m.sim >= 0.62 ? 1.4 : 0.7);
+      });
       if (embMap.size > 0) {
         const scored: Array<{ id: string; sim: number }> = [];
         for (const [cid, vec] of embMap) {
@@ -1264,6 +1401,22 @@ export class T3MemoryDatabase {
     const snippetExpr = fuzzyOrExpr || strictExpr || conceptExpr;
     if (topSlice.length > 0 && snippetExpr) {
       this.attachTopSnippets(topSlice, snippetExpr, terms);
+    }
+    // Semantic-only hits inside long threads: point at the matching window instead of nothing.
+    for (const h of topSlice) {
+      const ch = chunkHits.get(h.conversation.id);
+      if (h.snippets.length > 0 || !ch) continue;
+      const row = this.db
+        .prepare('SELECT role, content, created_at FROM messages WHERE conversation_id = ? AND ordinal = ?')
+        .get(h.conversation.id, ch.startOrdinal) as { role: string; content: string; created_at: number } | undefined;
+      if (row) {
+        h.snippets.push({
+          role: String(row.role),
+          ordinal: ch.startOrdinal,
+          snippet: `~ ${truncate(redactSecrets(String(row.content).replace(/\s+/g, ' ')), 110)}`,
+          createdAt: Number(row.created_at),
+        });
+      }
     }
 
     return topSlice;

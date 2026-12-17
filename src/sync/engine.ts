@@ -7,6 +7,7 @@ import { syncT3Code } from '../adapters/t3code.js';
 import type { SearchOptions, T3MemoryDatabase } from '../db/database.js';
 import {
   embedQuery,
+  findSemanticFocusOrdinal,
   getEmbedderStatus,
   syncConversationEmbeddings,
   type EmbedSyncReport,
@@ -167,6 +168,16 @@ export class T3MemoryEngine {
     if (imported > 0 || rep.totals.withBody > this.db.getEmbeddingCount()) {
       void this.scheduleEmbeddings();
     }
+  }
+
+  /**
+   * Resolve read({focus}) to an ordinal: exact FTS match first, then the best semantic chunk
+   * window for long threads (so paraphrased focus terms still land in the right place).
+   */
+  public async resolveFocusOrdinal(conversationId: string, focus: string): Promise<number | null> {
+    const lexical = this.db.findBestOrdinalInConversation(conversationId, focus);
+    if (lexical !== null) return lexical;
+    return findSemanticFocusOrdinal(this.db, conversationId, focus);
   }
 
   /**

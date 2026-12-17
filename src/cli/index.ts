@@ -183,7 +183,7 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log(`Memory mirror: ${getMemoryMarkdownPath()}`);
       console.log(`Conversations: ${stats.withBody} readable, ${stats.catalogOnly} catalog-only (${stats.conversations} total)`);
       console.log(`Messages:      ${stats.messages}`);
-      console.log(`Vectors:       ${stats.embeddings} — ${describeEmbedderStatus()}`);
+      console.log(`Vectors:       ${stats.embeddings} conversations + ${db.getChunkCount()} long-thread chunks — ${describeEmbedderStatus()}`);
       console.log(`Memories:      ${stats.memories}`);
       console.log('\nBy source:');
       for (const [src, info] of Object.entries(stats.bySource)) {
@@ -246,12 +246,15 @@ export async function runCli(argv: string[]): Promise<void> {
         return;
       }
       const mode = flags.mode === 'outline' ? 'outline' : 'messages';
+      let around = typeof flags.around === 'string' ? Number(flags.around) : undefined;
+      if (around === undefined && typeof flags.focus === 'string' && mode !== 'outline') {
+        around = (await engine.resolveFocusOrdinal(id, flags.focus)) ?? undefined;
+      }
       const res = db.readConversation({
         conversationId: id,
         mode,
-        around: typeof flags.around === 'string' ? Number(flags.around) : undefined,
+        around,
         window: typeof flags.window === 'string' ? Number(flags.window) : undefined,
-        focus: typeof flags.focus === 'string' ? flags.focus : undefined,
         turnLimit: typeof flags.turns === 'string' ? Number(flags.turns) : mode === 'outline' ? 24 : 10,
         offset: typeof flags.offset === 'string' ? Number(flags.offset) : 0,
         fromEnd: Boolean(flags['from-end']),
@@ -312,7 +315,7 @@ export async function runCli(argv: string[]): Promise<void> {
         return;
       }
       console.log(
-        `Embedded ${rep.embedded} conversation(s) (skipped ${rep.skipped}/${rep.totalEligible}) using ${rep.model} in ${rep.durationMs}ms.`,
+        `Embedded ${rep.embedded} conversation(s) + ${rep.chunksEmbedded} long-thread chunk(s) (skipped ${rep.skipped}/${rep.totalEligible}) using ${rep.model} in ${rep.durationMs}ms.`,
       );
       return;
     }
