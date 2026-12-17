@@ -7,16 +7,10 @@ export const RULE_END = '<!-- t3memory:end -->';
 
 export const GLOBAL_RULE_BLOCK = `${RULE_START}
 ## Cross-Agent History & Memory (t3Memory)
-
-You have the \`t3memory\` MCP server with unified, auto-synced access to the user's previous conversations across **Codex, Claude Code, Antigravity, T3 Code, OpenCode**, and imported chat archives, plus persistent cross-agent memory.
-
-- When you start working in a repo, call \`context({ workspace: <cwd> })\` once to load what was decided there before.
-- Whenever the user references prior chats, past projects, machine setups, preferences, or "what we did before", call \`t3memory\` proactively instead of guessing or asking them to repeat context.
-- Fast lookup pattern (1–2 calls):
-  1. \`search({ query, boostWorkspace })\` or \`list({ source?, workspace?, limit? })\` to scan titles, summaries, and highlighted snippets.
-  2. \`read({ id, turnLimit, fromEnd, maxCharsPerMessage })\` to pull clean dialogue from the best match.
-  3. \`context({ workspace, topic })\` for a one-shot project/topic briefing (saved memories + past threads).
-  4. \`memory({ action: "save", ... })\` when you discover durable preferences, architecture decisions, or machine setups worth remembering across agents.
+You have the \`t3memory\` MCP server (auto-synced history across Codex, Claude Code, Antigravity, T3 Code, OpenCode, and more).
+- When starting work in a repo, call \`context({ workspace })\` once.
+- When the user references prior chats, setups, or preferences, search \`t3memory\` proactively instead of guessing.
+- Save durable decisions/preferences with \`memory({ action: "save", ... })\`.
 ${RULE_END}`;
 
 export interface RuleTarget {

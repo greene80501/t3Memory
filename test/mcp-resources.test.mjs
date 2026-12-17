@@ -20,10 +20,8 @@ test('MCP resources expose memory, recent chats, workspace briefings, and conver
       assert.ok(mcp.init.result.capabilities.resources, 'server advertises resources');
       const list = await mcp.rpc('resources/list');
       const uris = list.result.resources.map((r) => r.uri);
-      assert.ok(uris.includes('t3memory://memory.md'));
-      assert.ok(uris.includes('t3memory://recent'));
-      assert.ok(uris.includes(`t3memory://workspace/${encodeURIComponent('C:/Repos/streams')}`));
-      assert.ok(uris.some((u) => u.startsWith('t3memory://conversation/')));
+      assert.deepEqual(uris.sort(), ['t3memory://memory.md', 't3memory://recent']);
+      assert.ok(JSON.stringify(list.result.resources).length < 600, 'resources/list stays compact (<600 chars)');
 
       const templates = await mcp.rpc('resources/templates/list');
       assert.deepEqual(

@@ -12,7 +12,7 @@ import { T3MemoryEngine } from '../sync/engine.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
 import { registerT3MemoryResources } from './resources.js';
 
-const SOURCE_ENUM = z.enum([
+const VALID_SOURCES = new Set<AgentSource>([
   'codex',
   'claude-code',
   'antigravity',
@@ -29,7 +29,7 @@ const SOURCE_ENUM = z.enum([
   'custom',
 ]);
 
-const CATEGORY_ENUM = z.enum([
+const VALID_CATEGORIES = new Set<MemoryNote['category']>([
   'preference',
   'project',
   'machine',
@@ -38,13 +38,24 @@ const CATEGORY_ENUM = z.enum([
   'workflow',
 ]);
 
+function parseSource(raw?: string): AgentSource | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase() as AgentSource;
+  return VALID_SOURCES.has(s) ? s : undefined;
+}
+
+function parseCategory(raw?: string): MemoryNote['category'] | undefined {
+  if (!raw) return undefined;
+  const c = raw.trim().toLowerCase() as MemoryNote['category'];
+  return VALID_CATEGORIES.has(c) ? c : undefined;
+}
+
 const DEFAULT_INLINE_CHAR_BUDGET = 3800;
 
 const MCP_INSTRUCTIONS = [
-  't3Memory: unified cross-agent chat history (Codex, Claude Code, Antigravity, T3 Code, OpenCode) + persistent memory.',
-  'Use proactively when the user mentions past chats, projects, setups, preferences, or prior work.',
-  'Calls: search({query, when?, file?, boostWorkspace?}) | list({source?, when?, file?, branch?, limit?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"history"|"dream"|"embed"|"sync"|"status", supersedes?}).',
-  '"Which chat changed auth.ts?" -> list({file:"auth.ts"}). Short IDs (e.g. c:a1b2c3d4, cc:e5f6a7b8, t3:12345678) work directly in read({id}). For long chats, pass around:<ordinal>, focus:"<terms>", or mode:"outline".',
+  't3Memory: local cross-agent chat history & persistent memory.',
+  'Use proactively when past chats, repos, setups, or preferences come up.',
+  'Tools: search({query, when?, file?, branch?, boostWorkspace?}) | list({source?, workspace?, when?, file?, branch?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"forget"|"history"|"dream"|"embed"|"sync"|"status"}).',
 ].join('\n');
 
 function shortWorkspace(ws: string | null, full = false): string | null {
@@ -181,17 +192,17 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   // 1. list
   server.tool(
     'list',
-    'List recent conversations across all coding agents.',
+    'List recent chats across agents.',
     {
-      source: SOURCE_ENUM.optional(),
+      source: z.string().optional(),
       workspace: z.string().optional(),
       cwd: z.string().optional(),
-      when: z.string().optional().describe('today|yesterday|this-week|last-month|7d'),
+      when: z.string().optional(),
       since: z.string().optional(),
-      file: z.string().optional().describe('Chats that touched this file, e.g. "auth.ts" or "src/auth.ts".'),
+      file: z.string().optional(),
       branch: z.string().optional(),
-      limit: z.number().int().min(1).max(50).optional(),
-      offset: z.number().int().min(0).optional(),
+      limit: z.number().optional(),
+      offset: z.number().optional(),
       detail: z.enum(['compact', 'full']).optional(),
       includeCatalogOnly: z.boolean().optional(),
     },
@@ -200,14 +211,14 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       const range = args.when ? parseRelativeTimeRange(args.when) : {};
       const sinceMs = args.since ? parseTimestampMs(args.since) : range.sinceMs;
       const rows = engine.db.listConversations({
-        source: args.source as AgentSource | undefined,
+        source: parseSource(args.source),
         file: args.file,
         branch: args.branch,
         workspace: args.workspace ?? args.cwd,
         sinceMs: sinceMs || undefined,
         untilMs: range.untilMs,
-        limit: args.limit ?? 12,
-        offset: args.offset ?? 0,
+        limit: Math.max(1, Math.min(Math.round(args.limit ?? 10), 50)),
+        offset: Math.max(0, Math.round(args.offset ?? 0)),
         includeCatalogOnly: args.includeCatalogOnly ?? false,
       });
       const stats = engine.db.getStats();
@@ -221,20 +232,20 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   // 2. search
   server.tool(
     'search',
-    'Hybrid FTS5 + semantic vector RRF search across all coding-agent chats.',
+    'Hybrid FTS5 + semantic search across all chats.',
     {
       query: z.string().optional(),
       q: z.string().optional(),
-      source: SOURCE_ENUM.optional(),
+      source: z.string().optional(),
       workspace: z.string().optional(),
       boostWorkspace: z.string().optional(),
       cwd: z.string().optional(),
-      when: z.string().optional().describe('today|yesterday|this-week|last-month|7d'),
+      when: z.string().optional(),
       since: z.string().optional(),
-      file: z.string().optional().describe('Only chats that touched this file.'),
+      file: z.string().optional(),
       branch: z.string().optional(),
-      limit: z.number().int().min(1).max(30).optional(),
-      rerank: z.boolean().optional().describe('Re-rank top hits with a local cross-encoder (slower, sharper).'),
+      limit: z.number().optional(),
+      rerank: z.boolean().optional(),
       detail: z.enum(['compact', 'full']).optional(),
       includeCatalogOnly: z.boolean().optional(),
     },
@@ -248,12 +259,12 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
         rerank: args.rerank,
         file: args.file,
         branch: args.branch,
-        source: args.source as AgentSource | undefined,
+        source: parseSource(args.source),
         workspace: args.workspace,
         boostWorkspace: args.boostWorkspace ?? args.cwd,
         sinceMs: sinceMs || undefined,
         untilMs: range.untilMs,
-        limit: args.limit ?? 6,
+        limit: Math.max(1, Math.min(Math.round(args.limit ?? 6), 30)),
         includeCatalogOnly: args.includeCatalogOnly ?? false,
       });
       return {
@@ -265,18 +276,18 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   // 3. read
   server.tool(
     'read',
-    'Read a conversation cleanly: supports mode:"outline", around:<ordinal>, focus:"<query>", or fromEnd.',
+    'Read a chat (mode:"outline"|"messages", around, focus, fromEnd).',
     {
       id: z.string().optional(),
       threadId: z.string().optional(),
       mode: z.enum(['messages', 'outline']).optional(),
-      around: z.number().int().min(0).optional().describe('Center on message ordinal.'),
-      window: z.number().int().min(1).max(20).optional(),
-      focus: z.string().optional().describe('Jump to turn matching terms.'),
-      turnLimit: z.number().int().min(1).max(60).optional(),
-      offset: z.number().int().min(0).optional(),
+      around: z.number().optional(),
+      window: z.number().optional(),
+      focus: z.string().optional(),
+      turnLimit: z.number().optional(),
+      offset: z.number().optional(),
       fromEnd: z.boolean().optional(),
-      maxCharsPerMessage: z.number().int().min(200).max(20000).optional(),
+      maxCharsPerMessage: z.number().optional(),
       includeTools: z.boolean().optional(),
     },
     async (args) => {
@@ -380,19 +391,19 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   // 4. context
   server.tool(
     'context',
-    'One-shot project/topic briefing: memories + matching past chats.',
+    'Project/topic briefing: memories + past chats.',
     {
       workspace: z.string().optional(),
       cwd: z.string().optional(),
       topic: z.string().optional(),
       query: z.string().optional(),
-      limit: z.number().int().min(1).max(15).optional(),
+      limit: z.number().optional(),
     },
     async (args) => {
       const ctx = await engine.getProjectContext({
         workspace: args.workspace ?? args.cwd,
         topic: args.topic ?? args.query,
-        limit: args.limit ?? 4,
+        limit: Math.max(1, Math.min(Math.round(args.limit ?? 4), 15)),
       });
 
       const sections: string[] = ['# t3Memory Briefing', ''];
@@ -427,22 +438,19 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
   // 5. memory
   server.tool(
     'memory',
-    'Manage durable memories, embeddings, consolidation, and sync.',
+    'Manage memories, forget chats, sync, embed, or dream.',
     {
       action: z.enum(['get', 'save', 'delete', 'forget', 'history', 'dream', 'embed', 'sync', 'status']),
-      id: z.string().optional().describe('Conversation ID or short ID (for action="forget").'),
+      id: z.string().optional(),
       query: z.string().optional(),
-      category: CATEGORY_ENUM.optional(),
+      category: z.string().optional(),
       workspace: z.string().optional(),
       key: z.string().optional(),
       title: z.string().optional(),
       content: z.string().optional(),
       tags: z.array(z.string()).optional(),
       sourceConversationId: z.string().optional(),
-      supersedes: z
-        .union([z.string(), z.array(z.string())])
-        .optional()
-        .describe('Key(s) of older memories this one replaces; they are retired, not deleted.'),
+      supersedes: z.union([z.string(), z.array(z.string())]).optional(),
       llm: z.boolean().optional(),
       force: z.boolean().optional(),
     },
@@ -498,7 +506,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       if (args.action === 'get') {
         const notes = engine.db.listMemories({
           query: args.query,
-          category: args.category,
+          category: parseCategory(args.category),
           workspace: args.workspace,
           limit: 20,
         });
@@ -513,7 +521,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
           key: args.key,
           title: redactSecrets(args.title),
           content: redactSecrets(args.content),
-          category: args.category ?? 'fact',
+          category: parseCategory(args.category) ?? 'fact',
           workspace: args.workspace ?? null,
           tags: args.tags ?? [],
           sourceConversationId: args.sourceConversationId ?? null,

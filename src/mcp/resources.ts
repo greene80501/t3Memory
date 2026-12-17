@@ -2,17 +2,14 @@ import fs from 'node:fs';
 import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getMemoryMarkdownPath } from '../shared/config.js';
 import { redactSecrets } from '../shared/redact.js';
-import { formatIsoDate, truncate } from '../shared/text.js';
+import { formatIsoDate } from '../shared/text.js';
 import type { T3MemoryEngine } from '../sync/engine.js';
 import { formatConversationList, formatMemories, formatSearchHits } from './server.js';
 
 /**
  * Native MCP resources: clients that support resource attachment can pull memory/context with zero
- * tool calls. URIs:
- *   t3memory://memory.md                  curated cross-agent memories (MEMORY.md)
- *   t3memory://recent                     the 15 most recent conversations across agents
- *   t3memory://workspace/{workspace}      briefing for one workspace (URL-encoded path)
- *   t3memory://conversation/{id}          last turns of one conversation (short or full id)
+ * tool calls. Keep `resources/list` compact (only the 2 static resources) while exposing workspace
+ * and conversation lookups as URI templates so clients never pay thousands of tokens per turn.
  */
 export function registerT3MemoryResources(server: McpServer, engine: T3MemoryEngine): void {
   const md = (uri: string, text: string) => ({
@@ -22,7 +19,7 @@ export function registerT3MemoryResources(server: McpServer, engine: T3MemoryEng
   server.registerResource(
     'memory',
     't3memory://memory.md',
-    { title: 'Cross-agent memory (MEMORY.md)', description: 'Curated durable memories shared by all agents.', mimeType: 'text/markdown' },
+    { title: 'MEMORY.md', description: 'Durable cross-agent memories.', mimeType: 'text/markdown' },
     async (uri) => {
       engine.db.exportMemoryMarkdown();
       const p = getMemoryMarkdownPath();
@@ -34,7 +31,7 @@ export function registerT3MemoryResources(server: McpServer, engine: T3MemoryEng
   server.registerResource(
     'recent',
     't3memory://recent',
-    { title: 'Recent conversations', description: 'Latest chats across Codex, Claude Code, Antigravity, T3 Code, OpenCode.', mimeType: 'text/markdown' },
+    { title: 'Recent chats', description: 'Latest 15 conversations across agents.', mimeType: 'text/markdown' },
     async (uri) => {
       engine.ensureFresh();
       return md(uri.href, formatConversationList(engine.db.listConversations({ limit: 15 }), '# Recent conversations'));
@@ -43,17 +40,8 @@ export function registerT3MemoryResources(server: McpServer, engine: T3MemoryEng
 
   server.registerResource(
     'workspace',
-    new ResourceTemplate('t3memory://workspace/{workspace}', {
-      list: async () => ({
-        resources: engine.db.listWorkspaces(20).map((w) => ({
-          uri: `t3memory://workspace/${encodeURIComponent(w.workspace)}`,
-          name: `Workspace ${w.workspace.split('/').slice(-2).join('/')}`,
-          description: `${w.count} conversation(s), latest ${formatIsoDate(w.latestAt)}`,
-          mimeType: 'text/markdown',
-        })),
-      }),
-    }),
-    { title: 'Workspace briefing', description: 'Memories and past chats for one workspace path.', mimeType: 'text/markdown' },
+    new ResourceTemplate('t3memory://workspace/{workspace}', { list: undefined }),
+    { title: 'Workspace briefing', description: 'Memories & chats for a URL-encoded workspace path.', mimeType: 'text/markdown' },
     async (uri, vars) => {
       const ws = decodeURIComponent(String(vars.workspace ?? ''));
       const ctx = await engine.getProjectContext({ workspace: ws, limit: 6 });
@@ -68,17 +56,8 @@ export function registerT3MemoryResources(server: McpServer, engine: T3MemoryEng
 
   server.registerResource(
     'conversation',
-    new ResourceTemplate('t3memory://conversation/{id}', {
-      list: async () => ({
-        resources: engine.db.listConversations({ limit: 20 }).map((c) => ({
-          uri: `t3memory://conversation/${encodeURIComponent(c.shortId)}`,
-          name: `[${c.source}] ${truncate(c.cleanTitle || c.title, 70)}`,
-          description: `${c.messageCount} messages, updated ${formatIsoDate(c.updatedAt)}`,
-          mimeType: 'text/markdown',
-        })),
-      }),
-    }),
-    { title: 'Conversation', description: 'The latest turns of one past conversation.', mimeType: 'text/markdown' },
+    new ResourceTemplate('t3memory://conversation/{id}', { list: undefined }),
+    { title: 'Conversation', description: 'Latest turns of one chat by short or full id.', mimeType: 'text/markdown' },
     async (uri, vars) => {
       const id = decodeURIComponent(String(vars.id ?? ''));
       const res = engine.db.readConversation({ conversationId: id, fromEnd: true, turnLimit: 6, maxCharsPerMessage: 1200 });
