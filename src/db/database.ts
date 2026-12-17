@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dotProduct } from '../search/embeddings.js';
+import {
+  decodeVectorToFloat32,
+  decodeVectorToQuantized,
+  dotProductQuantized,
+  isInt8VectorBlob,
+  quantizeVectorInt8,
+  type QuantizedVector,
+} from '../search/embeddings.js';
 import {
   buildFtsExprFromTerms,
   countTermCoverage,
@@ -83,7 +90,7 @@ export interface ReadOptions {
 interface ChunkVector {
   startOrdinal: number;
   endOrdinal: number;
-  vector: Float32Array;
+  vector: QuantizedVector;
 }
 
 export interface OutlineEntry {
@@ -157,7 +164,7 @@ export class T3MemoryDatabase {
   private vaultSession: VaultSession | null = null;
   private closed = false;
   private vocabCache: Set<string> | null = null;
-  private embeddingCache: Map<string, Float32Array> | null = null;
+  private embeddingCache: Map<string, QuantizedVector> | null = null;
   private chunkCache: Map<string, ChunkVector[]> | null = null;
 
   constructor(dbPath?: string) {
@@ -377,6 +384,41 @@ export class T3MemoryDatabase {
     if (!memCols.has('superseded_at')) this.db.exec('ALTER TABLE memories ADD COLUMN superseded_at INTEGER');
     if (Number(this.getMeta('redactor_version') ?? 0) < REDACTOR_VERSION) {
       this.rescrubSecrets();
+    }
+    this.compactVectorsToInt8();
+  }
+
+  /** One-time conversion of legacy Float32 vector blobs to 4x smaller Int8 quantized blobs. */
+  private compactVectorsToInt8(): void {
+    if (this.getMeta('vectors_int8_v1') === '1') return;
+    const embRows = this.db
+      .prepare('SELECT conversation_id, dim, vector FROM embeddings')
+      .all() as Array<{ conversation_id: string; dim: number; vector: Uint8Array }>;
+    const chunkRows = this.db
+      .prepare('SELECT conversation_id, chunk_index, vector FROM chunk_embeddings')
+      .all() as Array<{ conversation_id: string; chunk_index: number; vector: Uint8Array }>;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updEmb = this.db.prepare('UPDATE embeddings SET vector = ? WHERE conversation_id = ?');
+      for (const r of embRows) {
+        if (!r.vector || isInt8VectorBlob(r.vector, Number(r.dim))) continue;
+        const f32 = decodeVectorToFloat32(r.vector, Number(r.dim));
+        updEmb.run(quantizeVectorInt8(f32), r.conversation_id);
+      }
+      const updChunk = this.db.prepare(
+        'UPDATE chunk_embeddings SET vector = ? WHERE conversation_id = ? AND chunk_index = ?',
+      );
+      for (const c of chunkRows) {
+        if (!c.vector || isInt8VectorBlob(c.vector)) continue;
+        const f32 = decodeVectorToFloat32(c.vector);
+        updChunk.run(quantizeVectorInt8(f32), c.conversation_id, c.chunk_index);
+      }
+      this.setMeta('vectors_int8_v1', '1');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
@@ -1248,7 +1290,7 @@ export class T3MemoryDatabase {
   // --- Embeddings Persistence ---
 
   public saveEmbedding(conversationId: string, model: string, textHash: string, vector: Float32Array): void {
-    const bytes = new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+    const bytes = quantizeVectorInt8(vector);
     this.db
       .prepare(
         `INSERT INTO embeddings (conversation_id, model, dim, text_hash, vector, updated_at)
@@ -1302,7 +1344,7 @@ export class T3MemoryDatabase {
           c.endOrdinal,
           model,
           c.textHash,
-          new Uint8Array(c.vector.buffer, c.vector.byteOffset, c.vector.byteLength),
+          quantizeVectorInt8(c.vector),
         );
       });
       this.db.exec('COMMIT');
@@ -1318,11 +1360,7 @@ export class T3MemoryDatabase {
     const rows = this.db
       .prepare('SELECT vector FROM chunk_embeddings WHERE conversation_id = ? ORDER BY chunk_index ASC')
       .all(conversationId) as Array<{ vector: Uint8Array }>;
-    return rows.map((r) => {
-      const copy = new Uint8Array(r.vector.byteLength);
-      copy.set(r.vector);
-      return new Float32Array(copy.buffer, 0, copy.byteLength / 4);
-    });
+    return rows.map((r) => decodeVectorToFloat32(r.vector));
   }
 
   public getChunkCount(): number {
@@ -1337,13 +1375,11 @@ export class T3MemoryDatabase {
       .prepare('SELECT conversation_id, start_ordinal, end_ordinal, vector FROM chunk_embeddings ORDER BY conversation_id, chunk_index')
       .all() as Array<{ conversation_id: string; start_ordinal: number; end_ordinal: number; vector: Uint8Array }>;
     for (const r of rows) {
-      const copy = new Uint8Array(r.vector.byteLength);
-      copy.set(r.vector);
       const list = map.get(String(r.conversation_id)) ?? [];
       list.push({
         startOrdinal: Number(r.start_ordinal),
         endOrdinal: Number(r.end_ordinal),
-        vector: new Float32Array(copy.buffer, 0, copy.byteLength / 4),
+        vector: decodeVectorToQuantized(r.vector),
       });
       map.set(String(r.conversation_id), list);
     }
@@ -1351,16 +1387,43 @@ export class T3MemoryDatabase {
     return map;
   }
 
-  /** Best-matching chunk per conversation for a query vector (max cosine). */
-  public bestChunkMatches(queryVector: Float32Array, conversationId?: string): Map<string, { sim: number; startOrdinal: number }> {
+  /**
+   * Best-matching chunk per conversation for a query vector (max cosine).
+   * Single-conversation queries (e.g. read({focus})) query SQLite directly instead of loading
+   * every chunk in the database into RAM; large corpora optionally restrict to `candidateIds`.
+   */
+  public bestChunkMatches(
+    queryVector: Float32Array,
+    conversationId?: string,
+    candidateIds?: Set<string>,
+  ): Map<string, { sim: number; startOrdinal: number }> {
     const out = new Map<string, { sim: number; startOrdinal: number }>();
+
+    if (conversationId) {
+      const rows = this.db
+        .prepare('SELECT start_ordinal, end_ordinal, vector FROM chunk_embeddings WHERE conversation_id = ? ORDER BY chunk_index ASC')
+        .all(conversationId) as Array<{ start_ordinal: number; end_ordinal: number; vector: Uint8Array }>;
+      let best: { sim: number; startOrdinal: number } | null = null;
+      for (const r of rows) {
+        const q = decodeVectorToQuantized(r.vector, queryVector.length);
+        if (q.data.length !== queryVector.length) continue;
+        const sim = dotProductQuantized(queryVector, q);
+        if (!best || sim > best.sim) best = { sim, startOrdinal: Number(r.start_ordinal) };
+      }
+      if (best) out.set(conversationId, best);
+      return out;
+    }
+
     const chunks = this.getChunksInMemory();
-    const entries = conversationId ? [[conversationId, chunks.get(conversationId) ?? []] as const] : chunks.entries();
-    for (const [cid, list] of entries) {
+    const iter =
+      candidateIds && candidateIds.size > 0 && chunks.size > 200
+        ? Array.from(candidateIds).map((cid) => [cid, chunks.get(cid) ?? []] as const)
+        : chunks.entries();
+    for (const [cid, list] of iter) {
       let best: { sim: number; startOrdinal: number } | null = null;
       for (const c of list) {
-        if (c.vector.length !== queryVector.length) continue;
-        const sim = dotProduct(queryVector, c.vector);
+        if (c.vector.data.length !== queryVector.length) continue;
+        const sim = dotProductQuantized(queryVector, c.vector);
         if (!best || sim > best.sim) best = { sim, startOrdinal: c.startOrdinal };
       }
       if (best) out.set(cid, best);
@@ -1390,18 +1453,15 @@ export class T3MemoryDatabase {
     return Number(r?.cnt ?? 0);
   }
 
-  private getEmbeddingsInMemory(): Map<string, Float32Array> {
+  private getEmbeddingsInMemory(): Map<string, QuantizedVector> {
     if (this.embeddingCache) return this.embeddingCache;
-    const map = new Map<string, Float32Array>();
+    const map = new Map<string, QuantizedVector>();
     const rows = this.db
       .prepare('SELECT conversation_id, dim, vector FROM embeddings')
       .all() as Array<{ conversation_id: string; dim: number; vector: Uint8Array }>;
     for (const r of rows) {
       if (!r.vector) continue;
-      // Copy into an aligned ArrayBuffer so Float32Array view is always valid
-      const copy = new Uint8Array(r.vector.byteLength);
-      copy.set(r.vector);
-      map.set(String(r.conversation_id), new Float32Array(copy.buffer, 0, Number(r.dim)));
+      map.set(String(r.conversation_id), decodeVectorToQuantized(r.vector, Number(r.dim)));
     }
     this.embeddingCache = map;
     return map;
@@ -1811,9 +1871,27 @@ export class T3MemoryDatabase {
     const chunkHits = new Map<string, { sim: number; startOrdinal: number }>();
     if (opts.queryVector) {
       const embMap = this.getEmbeddingsInMemory();
-      // Channel 6: long-thread chunk windows, so a topic buried mid-thread still matches. Kept as its own,
-      // weaker channel (max-over-many-chunks is noisier than one conversation vector).
-      const chunkRanked = [...this.bestChunkMatches(opts.queryVector)]
+      const convCandidates = new Set<string>(rrfScores.keys());
+      if (embMap.size > 0) {
+        const scored: Array<{ id: string; sim: number }> = [];
+        for (const [cid, vec] of embMap) {
+          if (vec.data.length !== opts.queryVector.length) continue;
+          const sim = dotProductQuantized(opts.queryVector, vec);
+          if (sim >= 0.42) {
+            scored.push({ id: cid, sim });
+            vectorSims.set(cid, sim);
+          }
+        }
+        scored.sort((a, b) => b.sim - a.sim);
+        scored.slice(0, 60).forEach((s) => convCandidates.add(s.id));
+        scored.slice(0, 35).forEach((s, idx) => {
+          // Strong semantic weight when vector similarity is genuinely high (>0.62)
+          const w = s.sim >= 0.65 ? 2.6 : s.sim >= 0.55 ? 1.8 : 1.0;
+          addRrf(s.id, idx, w);
+        });
+      }
+      // Channel 6: long-thread chunk windows, candidate-filtered on large corpora.
+      const chunkRanked = [...this.bestChunkMatches(opts.queryVector, undefined, convCandidates)]
         .filter(([, m]) => m.sim >= 0.55)
         .sort((a, b) => b[1].sim - a[1].sim)
         .slice(0, 10);
@@ -1821,23 +1899,6 @@ export class T3MemoryDatabase {
         chunkHits.set(cid, m);
         addRrf(cid, idx, m.sim >= 0.62 ? 1.4 : 0.7);
       });
-      if (embMap.size > 0) {
-        const scored: Array<{ id: string; sim: number }> = [];
-        for (const [cid, vec] of embMap) {
-          if (vec.length !== opts.queryVector.length) continue;
-          const sim = dotProduct(opts.queryVector, vec);
-          if (sim >= 0.42) {
-            scored.push({ id: cid, sim });
-            vectorSims.set(cid, sim);
-          }
-        }
-        scored.sort((a, b) => b.sim - a.sim);
-        scored.slice(0, 35).forEach((s, idx) => {
-          // Strong semantic weight when vector similarity is genuinely high (>0.62)
-          const w = s.sim >= 0.65 ? 2.6 : s.sim >= 0.55 ? 1.8 : 1.0;
-          addRrf(s.id, idx, w);
-        });
-      }
     }
 
     if (rrfScores.size === 0) return [];

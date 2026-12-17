@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildConversationChunks, getEmbedderStatus, T3MemoryDatabase, T3MemoryEngine } from '../dist/lib.mjs';
+import {
+  buildConversationChunks,
+  decodeVectorToQuantized,
+  dotProduct,
+  dotProductQuantized,
+  getEmbedderStatus,
+  quantizeVectorInt8,
+  T3MemoryDatabase,
+  T3MemoryEngine,
+} from '../dist/lib.mjs';
 import { cleanupTempDir, makeConv, makeTempDir } from './helpers.mjs';
 
 test('buildConversationChunks windows long threads and caps mega-threads at 200 chunks', () => {
@@ -73,4 +82,25 @@ test('chunk vectors find a topic buried mid-thread for search and read(focus)', 
     else process.env.T3MEMORY_MODELS_DIR = prevModels;
     cleanupTempDir(tmp);
   }
+});
+
+test('Int8 vector quantization is ~4x smaller and preserves cosine similarity within 0.005', () => {
+  const mkUnit = (seed) => {
+    const v = new Float32Array(384);
+    let norm = 0;
+    for (let i = 0; i < 384; i++) {
+      v[i] = Math.sin((i + 1) * seed) * Math.cos((i + 3) * (seed * 0.7));
+      norm += v[i] * v[i];
+    }
+    norm = Math.sqrt(norm);
+    for (let i = 0; i < 384; i++) v[i] /= norm;
+    return v;
+  };
+  const a = mkUnit(1.3);
+  const b = mkUnit(1.4);
+  const exact = dotProduct(a, b);
+  const blob = quantizeVectorInt8(b);
+  assert.equal(blob.byteLength, 388, '384-dim Int8 vector + 4-byte scale = 388 bytes (vs 1536 bytes Float32)');
+  const approx = dotProductQuantized(a, decodeVectorToQuantized(blob, 384));
+  assert.ok(Math.abs(exact - approx) < 0.005, `diff too large: ${Math.abs(exact - approx)}`);
 });
