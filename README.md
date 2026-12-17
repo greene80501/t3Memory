@@ -74,8 +74,8 @@ flowchart LR
 Requires **Node.js >= 22.15.0** (uses built-in `node:sqlite` and `zlib.zstdDecompressSync`). `@huggingface/transformers` is an optional dependency — if absent or offline, lexical FTS5 + fuzzy + concept search keeps working cleanly.
 
 ```bash
-# 1. Install globally directly from GitHub (builds dist/ automatically via `prepare`)
-npm install -g github:greene80501/t3Memory
+# 1. Install globally directly from GitHub Releases (pre-built, no npmjs account or build step needed)
+npm install -g https://github.com/greene80501/t3Memory/releases/download/v0.3.0/t3memory-0.3.0.tgz
 
 # 2. One-command onboarding: detect agents, sync, embed, install rules/hooks, print MCP configs
 t3memory init
@@ -84,11 +84,12 @@ t3memory init
 t3memory doctor
 ```
 
-Or install from a local clone:
+Or install from `main` / a local clone:
 
 ```bash
-npm install
-npm run install-global   # packs & installs a self-contained global copy
+npm install -g --allow-scripts=t3memory github:greene80501/t3Memory
+# or from a local clone:
+npm install && npm run install-global
 ```
 
 ## T3 Code & MCP Client Setup
