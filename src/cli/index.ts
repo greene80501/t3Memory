@@ -29,6 +29,7 @@ import { ALL_REMOTE_AGENTS, pullRemoteHost, type RemoteAgent } from '../sync/rem
 import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
+import { startWebUiServer } from '../web/server.js';
 
 function parseFlags(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
   const positionals: string[] = [];
@@ -140,6 +141,7 @@ COMMANDS
                                        One-command onboarding: detect agents, sync, embed, install rules/hooks, print MCP configs
   doctor [--json]                      Verify Node, SQLite/FTS5, embeddings, detected agents, rules, and config health
   uninstall [--purge]                  Remove installed rules & hooks (--purge also deletes ~/.t3memory)
+  ui [--port 3737] [--host 127.0.0.1]  Launch a local web UI to browse/search history and manage memories
   help                                 Show this help`);
 }
 
@@ -649,6 +651,21 @@ export async function runCli(argv: string[]): Promise<void> {
         console.log(`  ${formatIsoDate(v.validFrom)} → ${formatIsoDate(v.validUntil)} [${v.reason}] ${v.title} — ${v.content}`);
       }
       if (!h.current && h.versions.length === 0) console.log(`No memory "${key}".`);
+      return;
+    }
+
+    if (cmd === 'ui' || cmd === 'web') {
+      const port = typeof flags.port === 'string' ? Number(flags.port) : 3737;
+      const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
+      const handle = await startWebUiServer(engine, { host, port });
+      console.log(`t3Memory local UI listening at ${handle.url} (Ctrl+C to stop)`);
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          handle.close().finally(resolve);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
       return;
     }
 
