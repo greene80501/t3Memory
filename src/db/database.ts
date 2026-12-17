@@ -12,6 +12,14 @@ import {
   parseSearchQuery,
 } from '../search/ranking.js';
 import { ensureDataDir, getDbPath, isConversationExcluded, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
+import {
+  closeVaultSession,
+  getEncryptedDbPath,
+  isVaultEncrypted,
+  openVaultSession,
+  resolveVaultPassphrase,
+  type VaultSession,
+} from '../shared/vault.js';
 import { isT3MemoryInternalPrompt } from '../shared/internal.js';
 import { redactSecrets } from '../shared/redact.js';
 import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
@@ -144,7 +152,10 @@ export function openExternalSqliteReadOnly(dbFilePath: string): {
 
 export class T3MemoryDatabase {
   public readonly dbPath: string;
+  public readonly encrypted: boolean;
   private readonly db: DatabaseSync;
+  private vaultSession: VaultSession | null = null;
+  private closed = false;
   private vocabCache: Set<string> | null = null;
   private embeddingCache: Map<string, Float32Array> | null = null;
   private chunkCache: Map<string, ChunkVector[]> | null = null;
@@ -157,7 +168,24 @@ export class T3MemoryDatabase {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
       this.dbPath = dbPath;
     }
-    this.db = new DatabaseSync(this.dbPath);
+
+    let openPath = this.dbPath;
+    if (isVaultEncrypted(this.dbPath)) {
+      const encPath = getEncryptedDbPath(this.dbPath);
+      const passphrase = resolveVaultPassphrase();
+      if (!passphrase) {
+        throw new Error(
+          `Database is encrypted at ${encPath}. Set T3MEMORY_KEY or T3MEMORY_KEY_FILE to unlock, or run "t3memory decrypt".`,
+        );
+      }
+      this.vaultSession = openVaultSession(encPath, passphrase);
+      openPath = this.vaultSession.tempDbPath;
+      this.encrypted = true;
+    } else {
+      this.encrypted = false;
+    }
+
+    this.db = new DatabaseSync(openPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -168,10 +196,24 @@ export class T3MemoryDatabase {
   }
 
   public close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      if (this.vaultSession) {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      }
+    } catch {
+      // ignore
+    }
     try {
       this.db.close();
     } catch {
       // ignore
+    }
+    if (this.vaultSession) {
+      const session = this.vaultSession;
+      this.vaultSession = null;
+      closeVaultSession(session);
     }
   }
 

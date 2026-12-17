@@ -8,12 +8,19 @@ import {
   APP_VERSION,
   getConfigPath,
   getDataDir,
+  getDbPath,
   getHomeDir,
   getMemoryMarkdownPath,
   loadConfig,
   saveConfig,
 } from '../shared/config.js';
 import { installGlobalRules } from '../shared/rules.js';
+import {
+  decryptDatabaseFile,
+  encryptDatabaseFile,
+  isVaultEncrypted,
+  resolveVaultPassphrase,
+} from '../shared/vault.js';
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
 import type { AgentSource, ExtraImportSource, MemoryNote, RemoteHost } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
@@ -121,6 +128,8 @@ COMMANDS
   forget <id> [--undo] [--list]        Remove a chat from DB & search indexes and prevent re-import
   exclude [list|add <glob>|remove <glob>]
                                        Manage excluded folder/path/chat patterns (e.g. "~/work/client-x/**")
+  encrypt [--key-file <path>]          Encrypt memory.sqlite at rest (AES-256-GCM; uses T3MEMORY_KEY / T3MEMORY_KEY_FILE)
+  decrypt [--key-file <path>]          Decrypt memory.sqlite.enc back to plaintext SQLite
   maintain                             Retire duplicate memories and refresh auto-dream memories (runs daily in the MCP server)
   memory-history <key>                 Show a memory's current and past versions
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
@@ -183,6 +192,44 @@ export async function runCli(argv: string[]): Promise<void> {
     for (const r of results) {
       console.log(`  [${r.status}] (${r.agent}) ${r.filePath}`);
     }
+    return;
+  }
+
+  if (cmd === 'encrypt') {
+    const plainPath = getDbPath();
+    if (isVaultEncrypted(plainPath)) {
+      console.log(`Database is already encrypted at ${plainPath}.enc.`);
+      return;
+    }
+    const passphrase = resolveVaultPassphrase({
+      keyFile: typeof flags['key-file'] === 'string' ? flags['key-file'] : undefined,
+    });
+    if (!passphrase) {
+      console.error('Set T3MEMORY_KEY, T3MEMORY_KEY_FILE, or pass --key-file <path> to encrypt the database.');
+      process.exitCode = 1;
+      return;
+    }
+    const res = encryptDatabaseFile(plainPath, passphrase);
+    console.log(`Encrypted database -> ${res.encPath} (${(res.bytes / 1024).toFixed(1)} KB, AES-256-GCM). Plaintext removed.`);
+    return;
+  }
+
+  if (cmd === 'decrypt') {
+    const plainPath = getDbPath();
+    if (!isVaultEncrypted(plainPath)) {
+      console.log(`Database at ${plainPath} is not encrypted.`);
+      return;
+    }
+    const passphrase = resolveVaultPassphrase({
+      keyFile: typeof flags['key-file'] === 'string' ? flags['key-file'] : undefined,
+    });
+    if (!passphrase) {
+      console.error('Set T3MEMORY_KEY, T3MEMORY_KEY_FILE, or pass --key-file <path> to decrypt the database.');
+      process.exitCode = 1;
+      return;
+    }
+    const res = decryptDatabaseFile(plainPath, passphrase);
+    console.log(`Decrypted database -> ${res.plainPath} (${(res.bytes / 1024).toFixed(1)} KB). Encrypted vault removed.`);
     return;
   }
 
