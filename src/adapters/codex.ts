@@ -226,9 +226,11 @@ export function syncCodexDir(
     try {
       const { db: hdb, cleanup } = openExternalSqliteReadOnly(threadHistoryDb);
       try {
+        // One aggregate pass gives each thread's newest item time, so unchanged threads are skipped
+        // without fetching or parsing their items (a single new message no longer re-parses everything).
         const threadIds = hdb
-          .prepare('SELECT DISTINCT thread_id FROM thread_items')
-          .all() as Array<{ thread_id: string }>;
+          .prepare('SELECT thread_id, MAX(created_at_ms) AS last_ms FROM thread_items GROUP BY thread_id')
+          .all() as Array<{ thread_id: string; last_ms: number | null }>;
 
         const getItems = hdb.prepare(
           `SELECT item_type, item_json, created_at_ms, rollout_ordinal
@@ -238,9 +240,18 @@ export function syncCodexDir(
            ORDER BY rollout_ordinal ASC, created_at_ms ASC`,
         );
 
-        for (const { thread_id: threadId } of threadIds) {
+        for (const { thread_id: threadId, last_ms: lastItemMs } of threadIds) {
           result.discovered++;
           const id = hostLabel === 'local' ? `codex:${threadId}` : `codex:${hostLabel}:${threadId}`;
+          const lastItemTs = parseTimestampMs(lastItemMs);
+          if (!opts?.force && lastItemTs > 0) {
+            const prev = db.getConversationMtime(id);
+            if (prev && prev.hasBody && prev.sourceMtimeMs >= lastItemTs) {
+              importedIds.add(threadId);
+              result.skipped++;
+              continue;
+            }
+          }
           const meta = metaMap.get(threadId);
           const isSubagent = Boolean(meta?.isSubagent || subagentIds.has(threadId));
           if (isSubagent && !opts?.includeSubagents) {
