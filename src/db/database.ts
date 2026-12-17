@@ -307,6 +307,43 @@ export class T3MemoryDatabase {
       this.ensureFtsTablesV2();
     }
     this.backfillConversationFiles();
+    this.fixShortIdCollisions();
+  }
+
+  /** Short id that no *other* conversation already uses (falls back to the disambiguated form). */
+  private uniqueShortId(id: string, source: string, externalId: string): string {
+    const base = makeShortId(source, externalId);
+    const clash = this.db.prepare('SELECT 1 FROM conversations WHERE short_id = ? AND id != ? LIMIT 1').get(base, id);
+    if (!clash) return base;
+    const longer = makeShortId(source, externalId, true);
+    const clash2 = this.db.prepare('SELECT 1 FROM conversations WHERE short_id = ? AND id != ? LIMIT 1').get(longer, id);
+    return clash2 ? `${makeShortId(source, '')}${id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}` : longer;
+  }
+
+  /**
+   * Repair databases where two conversations share a short id: the earliest-created keeps the short
+   * form (so handles already quoted in chats/memories stay valid), the rest get disambiguated ids.
+   */
+  private fixShortIdCollisions(): void {
+    if (this.getMeta('short_id_collisions_fixed') === '1') return;
+    const groups = this.db
+      .prepare('SELECT short_id FROM conversations GROUP BY short_id HAVING COUNT(*) > 1')
+      .all() as Array<{ short_id: string }>;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const upd = this.db.prepare('UPDATE conversations SET short_id = ? WHERE id = ?');
+      for (const g of groups) {
+        const rows = this.db
+          .prepare('SELECT id, source, external_id FROM conversations WHERE short_id = ? ORDER BY created_at ASC, id ASC')
+          .all(g.short_id) as Array<{ id: string; source: string; external_id: string }>;
+        for (const r of rows.slice(1)) upd.run(makeShortId(r.source, r.external_id, true), r.id);
+      }
+      this.setMeta('short_id_collisions_fixed', '1');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   /** One-time fill of conversation_files from files_touched_json for databases created before it existed. */
@@ -662,7 +699,7 @@ export class T3MemoryDatabase {
     try {
       for (const conv of convs) {
         const ws = normalizeWorkspacePath(conv.workspace);
-        const shortId = makeShortId(conv.source, conv.externalId);
+        const shortId = this.uniqueShortId(conv.id, conv.source, conv.externalId);
         const turnCount = conv.messages.filter((m) => m.role === 'user').length;
         const charCount = conv.messages.reduce((sum, m) => sum + m.content.length, 0);
 

@@ -285,7 +285,11 @@ export function wordOverlapRatio(a: string, b: string): number {
 /**
  * Compute a compact, stable short handle for a conversation (e.g. `c:a1b2c3d4`, `cc:e5f6a7b8`, `t3:12345678`).
  */
-export function makeShortId(source: string, externalId: string): string {
+/**
+ * Compact handle like `c:01a268a4`. Codex ids are time-ordered UUIDv7s, so two threads created in
+ * the same moment share the first 8 chars: `disambiguate` appends the id's last 4 chars as a tiebreak.
+ */
+export function makeShortId(source: string, externalId: string, disambiguate = false): string {
   const prefixMap: Record<string, string> = {
     codex: 'c',
     'claude-code': 'cc',
@@ -297,7 +301,9 @@ export function makeShortId(source: string, externalId: string): string {
   };
   const prefix = prefixMap[source] ?? source.slice(0, 3);
   const cleaned = externalId.replace(/^ses_/, '').replace(/[^a-zA-Z0-9]/g, '');
-  return `${prefix}:${cleaned.slice(0, 8).toLowerCase()}`;
+  const base = cleaned.slice(0, 8).toLowerCase();
+  if (!disambiguate || cleaned.length <= 8) return `${prefix}:${base}`;
+  return `${prefix}:${base}${cleaned.slice(-4).toLowerCase()}`;
 }
 
 /**
