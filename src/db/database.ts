@@ -1,0 +1,1640 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { dotProduct } from '../search/embeddings.js';
+import {
+  buildFtsExprFromTerms,
+  countTermCoverage,
+  expandConceptTerms,
+  extractVocabWords,
+  findFuzzyVocabMatches,
+  parseSearchQuery,
+} from '../search/ranking.js';
+import { ensureDataDir, getDbPath, normalizeWorkspacePath } from '../shared/config.js';
+import { redactSecrets } from '../shared/redact.js';
+import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
+import type {
+  AgentSource,
+  ConversationRow,
+  ImportedConversation,
+  MemoryNote,
+  MessageRow,
+  SearchHit,
+} from '../shared/types.js';
+
+const SCHEMA_VERSION = 2;
+
+export interface ListOptions {
+  source?: AgentSource;
+  workspace?: string;
+  sinceMs?: number;
+  untilMs?: number;
+  limit?: number;
+  offset?: number;
+  includeCatalogOnly?: boolean;
+  includeSubagents?: boolean;
+}
+
+export interface SearchOptions {
+  query: string;
+  queryVector?: Float32Array | null;
+  source?: AgentSource;
+  workspace?: string;
+  boostWorkspace?: string;
+  sinceMs?: number;
+  untilMs?: number;
+  limit?: number;
+  includeCatalogOnly?: boolean;
+  includeSubagents?: boolean;
+}
+
+export interface ReadOptions {
+  conversationId: string;
+  mode?: 'messages' | 'outline';
+  turnLimit?: number;
+  offset?: number;
+  fromEnd?: boolean;
+  around?: number;
+  window?: number;
+  focus?: string;
+  maxCharsPerMessage?: number;
+  includeTools?: boolean;
+}
+
+export interface OutlineEntry {
+  ordinal: number;
+  createdAt: number;
+  userPreview: string;
+  replyPreview: string;
+  tools: string | null;
+}
+
+/**
+ * Safely open an external SQLite database read-only without blocking or corrupting
+ * live Codex / T3 Code / OpenCode databases.
+ */
+export function openExternalSqliteReadOnly(dbFilePath: string): {
+  db: DatabaseSync;
+  cleanup: () => void;
+} {
+  try {
+    const db = new DatabaseSync(dbFilePath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 3000;');
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    return {
+      db,
+      cleanup: () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  } catch {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't3mem-ro-'));
+    const base = path.basename(dbFilePath);
+    const dst = path.join(tmpDir, base);
+    fs.copyFileSync(dbFilePath, dst);
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = dbFilePath + suffix;
+      if (fs.existsSync(sidecar)) {
+        try {
+          fs.copyFileSync(sidecar, dst + suffix);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const db = new DatabaseSync(dst, { readOnly: true });
+    return {
+      db,
+      cleanup: () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+}
+
+export class T3MemoryDatabase {
+  public readonly dbPath: string;
+  private readonly db: DatabaseSync;
+  private vocabCache: Set<string> | null = null;
+  private embeddingCache: Map<string, Float32Array> | null = null;
+
+  constructor(dbPath?: string) {
+    if (!dbPath) {
+      ensureDataDir();
+      this.dbPath = getDbPath();
+    } else {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      this.dbPath = dbPath;
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA mmap_size = 67108864;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
+    this.initSchema();
+  }
+
+  public close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private initSchema(): void {
+    const verRow = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
+    const currentVer = Number(verRow?.user_version ?? 0);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        short_id TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        host_id TEXT NOT NULL DEFAULT 'local',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        clean_title TEXT,
+        clean_summary TEXT,
+        workspace TEXT,
+        git_branch TEXT,
+        model TEXT,
+        files_touched_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        body_preview TEXT NOT NULL DEFAULT '',
+        has_body INTEGER NOT NULL DEFAULT 1,
+        is_subagent INTEGER NOT NULL DEFAULT 0,
+        mirror_of TEXT,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        char_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        source_path TEXT NOT NULL DEFAULT '',
+        source_mtime_ms INTEGER NOT NULL DEFAULT 0,
+        indexed_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conv_source_updated
+        ON conversations(source, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_updated
+        ON conversations(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_workspace
+        ON conversations(workspace);
+      CREATE INDEX IF NOT EXISTS idx_conv_has_body
+        ON conversations(has_body, is_subagent, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tool_summary TEXT,
+        model TEXT,
+        is_fts_indexed INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(conversation_id, ordinal)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_msg_conv_ord
+        ON messages(conversation_id, ordinal ASC);
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        mem_key TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'fact',
+        workspace TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        source_conversation_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memories_updated
+        ON memories(updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        memory_id UNINDEXED,
+        mem_key,
+        title,
+        content,
+        workspace,
+        tags,
+        tokenize = 'porter unicode61 remove_diacritics 2'
+      );
+
+      CREATE TABLE IF NOT EXISTS embeddings (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        text_hash TEXT NOT NULL,
+        vector BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_watermarks (
+        source_key TEXT PRIMARY KEY,
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        last_synced_at INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    if (currentVer < SCHEMA_VERSION) {
+      this.migrateToV2();
+    } else {
+      this.ensureFtsTablesV2();
+    }
+  }
+
+  private ensureFtsTablesV2(): void {
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_conv_short_id ON conversations(short_id);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
+        conversation_id UNINDEXED,
+        title,
+        summary,
+        workspace,
+        files_touched,
+        tags,
+        body_preview,
+        tokenize = 'porter unicode61 remove_diacritics 2',
+        prefix = '2 3'
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content,
+        content = 'messages',
+        content_rowid = 'id',
+        tokenize = 'porter unicode61 remove_diacritics 2',
+        prefix = '2 3'
+      );
+    `);
+  }
+
+  private migrateToV2(): void {
+    // Ensure new columns exist on older DBs
+    const convCols = new Set(
+      (this.db.prepare('PRAGMA table_info(conversations)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const alterConv: Array<[string, string]> = [
+      ['short_id', "TEXT NOT NULL DEFAULT ''"],
+      ['clean_title', 'TEXT'],
+      ['clean_summary', 'TEXT'],
+      ['body_preview', "TEXT NOT NULL DEFAULT ''"],
+      ['mirror_of', 'TEXT'],
+    ];
+    for (const [col, def] of alterConv) {
+      if (!convCols.has(col)) {
+        this.db.exec(`ALTER TABLE conversations ADD COLUMN ${col} ${def}`);
+      }
+    }
+
+    const msgCols = new Set(
+      (this.db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!msgCols.has('is_fts_indexed')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN is_fts_indexed INTEGER NOT NULL DEFAULT 1');
+    }
+
+    // Backfill short_id on existing conversations
+    const missingShort = this.db
+      .prepare("SELECT id, source, external_id FROM conversations WHERE short_id = '' OR short_id IS NULL")
+      .all() as Array<{ id: string; source: string; external_id: string }>;
+    if (missingShort.length > 0) {
+      const upd = this.db.prepare('UPDATE conversations SET short_id = ? WHERE id = ?');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const r of missingShort) {
+          upd.run(makeShortId(r.source, r.external_id), r.id);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    // Rebuild FTS5 virtual tables as external-content + prefix='2 3'
+    this.db.exec('DROP TABLE IF EXISTS conversations_fts');
+    this.db.exec('DROP TABLE IF EXISTS messages_fts');
+    this.ensureFtsTablesV2();
+
+    // Repopulate FTS tables cleanly from existing rows
+    const existingConvs = this.db
+      .prepare(
+        `SELECT id, title, summary, clean_title, clean_summary, workspace, files_touched_json, tags_json, body_preview, is_subagent, mirror_of
+         FROM conversations`,
+      )
+      .all() as Array<{
+        id: string;
+        title: string;
+        summary: string;
+        clean_title: string | null;
+        clean_summary: string | null;
+        workspace: string | null;
+        files_touched_json: string;
+        tags_json: string;
+        body_preview: string;
+        is_subagent: number;
+        mirror_of: string | null;
+      }>;
+
+    if (existingConvs.length > 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const insConvFts = this.db.prepare(
+          `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const insMsgFts = this.db.prepare('INSERT INTO messages_fts (rowid, content) VALUES (?, ?)');
+        const markIndexed = this.db.prepare('UPDATE messages SET is_fts_indexed = ? WHERE conversation_id = ?');
+        const getMsgs = this.db.prepare('SELECT id, content FROM messages WHERE conversation_id = ?');
+
+        for (const c of existingConvs) {
+          const files = safeParseStringArray(c.files_touched_json).join(' ');
+          const tags = safeParseStringArray(c.tags_json).join(' ');
+          insConvFts.run(
+            c.id,
+            c.clean_title || c.title,
+            c.clean_summary || c.summary,
+            c.workspace ?? '',
+            files,
+            tags,
+            c.body_preview || '',
+          );
+
+          const shouldIndexMsgs = c.is_subagent === 0 && !c.mirror_of;
+          markIndexed.run(shouldIndexMsgs ? 1 : 0, c.id);
+          if (shouldIndexMsgs) {
+            const msgs = getMsgs.all(c.id) as Array<{ id: number; content: string }>;
+            for (const m of msgs) {
+              if (m.content.trim()) insMsgFts.run(m.id, m.content);
+            }
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    this.optimizeIndex(true);
+  }
+
+  public optimizeIndex(vacuum = false): void {
+    try {
+      this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES('optimize')");
+      this.db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')");
+      if (vacuum) {
+        this.db.exec('VACUUM');
+      }
+    } catch {
+      // ignore if locked
+    }
+  }
+
+  public verifyFtsIntegrity(): boolean {
+    try {
+      this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')");
+      this.db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('integrity-check')");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public getWatermark(sourceKey: string): { mtimeMs: number; sizeBytes: number; lastSyncedAt: number } | null {
+    const row = this.db
+      .prepare('SELECT mtime_ms, size_bytes, last_synced_at FROM sync_watermarks WHERE source_key = ?')
+      .get(sourceKey) as { mtime_ms: number; size_bytes: number; last_synced_at: number } | undefined;
+    if (!row) return null;
+    return {
+      mtimeMs: Number(row.mtime_ms),
+      sizeBytes: Number(row.size_bytes),
+      lastSyncedAt: Number(row.last_synced_at),
+    };
+  }
+
+  public setWatermark(sourceKey: string, mtimeMs: number, sizeBytes: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO sync_watermarks (source_key, mtime_ms, size_bytes, last_synced_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(source_key) DO UPDATE SET
+           mtime_ms = excluded.mtime_ms,
+           size_bytes = excluded.size_bytes,
+           last_synced_at = excluded.last_synced_at`,
+      )
+      .run(sourceKey, Math.round(mtimeMs), Math.round(sizeBytes), Date.now());
+  }
+
+  public getConversationMtime(id: string): { sourceMtimeMs: number; messageCount: number; hasBody: boolean } | null {
+    const row = this.db
+      .prepare('SELECT source_mtime_ms, message_count, has_body FROM conversations WHERE id = ?')
+      .get(id) as { source_mtime_ms: number; message_count: number; has_body: number } | undefined;
+    if (!row) return null;
+    return {
+      sourceMtimeMs: Number(row.source_mtime_ms),
+      messageCount: Number(row.message_count),
+      hasBody: Number(row.has_body) === 1,
+    };
+  }
+
+  public upsertConversations(convs: ImportedConversation[]): number {
+    if (convs.length === 0) return 0;
+
+    const getClean = this.db.prepare('SELECT clean_title, clean_summary FROM conversations WHERE id = ?');
+    const upsertConv = this.db.prepare(`
+      INSERT INTO conversations (
+        id, short_id, source, external_id, host_id, title, summary, workspace, git_branch, model,
+        files_touched_json, tags_json, body_preview, has_body, is_subagent, mirror_of,
+        turn_count, message_count, char_count, created_at, updated_at,
+        source_path, source_mtime_ms, indexed_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        short_id = excluded.short_id,
+        host_id = excluded.host_id,
+        title = excluded.title,
+        summary = excluded.summary,
+        workspace = COALESCE(excluded.workspace, conversations.workspace),
+        git_branch = COALESCE(excluded.git_branch, conversations.git_branch),
+        model = COALESCE(excluded.model, conversations.model),
+        files_touched_json = excluded.files_touched_json,
+        tags_json = excluded.tags_json,
+        body_preview = excluded.body_preview,
+        has_body = excluded.has_body,
+        is_subagent = excluded.is_subagent,
+        mirror_of = excluded.mirror_of,
+        turn_count = excluded.turn_count,
+        message_count = excluded.message_count,
+        char_count = excluded.char_count,
+        created_at = CASE WHEN excluded.created_at > 0 THEN excluded.created_at ELSE conversations.created_at END,
+        updated_at = CASE WHEN excluded.updated_at > 0 THEN excluded.updated_at ELSE conversations.updated_at END,
+        source_path = excluded.source_path,
+        source_mtime_ms = excluded.source_mtime_ms,
+        indexed_at = excluded.indexed_at
+    `);
+
+    const getOldIndexedMsgs = this.db.prepare(
+      'SELECT id, content FROM messages WHERE conversation_id = ? AND is_fts_indexed = 1',
+    );
+    const delMsgFtsRow = this.db.prepare(
+      "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)",
+    );
+    const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
+    const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?');
+
+    const insMsg = this.db.prepare(`
+      INSERT INTO messages (conversation_id, ordinal, role, content, tool_summary, model, is_fts_indexed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insMsgFts = this.db.prepare('INSERT INTO messages_fts (rowid, content) VALUES (?, ?)');
+    const insConvFts = this.db.prepare(`
+      INSERT INTO conversations_fts (
+        conversation_id, title, summary, workspace, files_touched, tags, body_preview
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    let count = 0;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const conv of convs) {
+        const ws = normalizeWorkspacePath(conv.workspace);
+        const shortId = makeShortId(conv.source, conv.externalId);
+        const turnCount = conv.messages.filter((m) => m.role === 'user').length;
+        const charCount = conv.messages.reduce((sum, m) => sum + m.content.length, 0);
+
+        const previewChunks: string[] = [];
+        let previewLen = 0;
+        for (const msg of conv.messages) {
+          if (msg.content.trim().length > 0 && previewLen < 2400) {
+            const slice = msg.content.slice(0, 500);
+            previewChunks.push(slice);
+            previewLen += slice.length;
+          }
+        }
+        const bodyPreview = previewChunks.join('\n');
+
+        // Preserve any LLM-cleaned title/summary across incremental syncs
+        const prevClean = getClean.get(conv.id) as
+          | { clean_title: string | null; clean_summary: string | null }
+          | undefined;
+
+        upsertConv.run(
+          conv.id,
+          shortId,
+          conv.source,
+          conv.externalId,
+          conv.hostId || 'local',
+          conv.title,
+          conv.summary,
+          ws,
+          conv.gitBranch,
+          conv.model,
+          JSON.stringify(conv.filesTouched),
+          JSON.stringify(conv.tags),
+          bodyPreview,
+          conv.hasBody ? 1 : 0,
+          conv.isSubagent ? 1 : 0,
+          conv.mirrorOf ?? null,
+          turnCount,
+          conv.messages.length,
+          charCount,
+          Math.round(conv.createdAt),
+          Math.round(conv.updatedAt),
+          conv.sourcePath,
+          Math.round(conv.sourceMtimeMs),
+          now,
+        );
+
+        // External-content FTS5 requires deleting old FTS entries BEFORE deleting rows from `messages`
+        const oldIndexed = getOldIndexedMsgs.all(conv.id) as Array<{ id: number; content: string }>;
+        for (const old of oldIndexed) {
+          delMsgFtsRow.run(old.id, old.content);
+        }
+        delMsgs.run(conv.id);
+        delConvFts.run(conv.id);
+
+        // Only index canonical (non-mirror, non-subagent) messages into messages_fts
+        const shouldIndexMsgs = !conv.isSubagent && !conv.mirrorOf;
+        for (const msg of conv.messages) {
+          const hasText = msg.content.trim().length > 0;
+          const willIndex = shouldIndexMsgs && hasText ? 1 : 0;
+          const info = insMsg.run(
+            conv.id,
+            msg.ordinal,
+            msg.role,
+            msg.content,
+            msg.toolSummary ?? null,
+            msg.model ?? null,
+            willIndex,
+            Math.round(msg.createdAt),
+          );
+          if (willIndex === 1) {
+            insMsgFts.run(Number(info.lastInsertRowid), msg.content);
+          }
+        }
+
+        insConvFts.run(
+          conv.id,
+          prevClean?.clean_title || conv.title,
+          prevClean?.clean_summary || conv.summary,
+          ws ?? '',
+          conv.filesTouched.join(' '),
+          conv.tags.join(' '),
+          bodyPreview,
+        );
+        count++;
+      }
+      this.db.exec('COMMIT');
+      this.vocabCache = null;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return count;
+  }
+
+  public setCleanMetadata(conversationId: string, cleanTitle: string, cleanSummary: string): boolean {
+    const conv = this.getConversation(conversationId);
+    if (!conv) return false;
+    const ct = redactSecrets(cleanTitle.trim());
+    const cs = redactSecrets(cleanSummary.trim());
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('UPDATE conversations SET clean_title = ?, clean_summary = ? WHERE id = ?')
+        .run(ct || null, cs || null, conv.id);
+
+      const previewRow = this.db
+        .prepare('SELECT body_preview FROM conversations WHERE id = ?')
+        .get(conv.id) as { body_preview: string } | undefined;
+
+      this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conv.id);
+      this.db
+        .prepare(
+          `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          conv.id,
+          ct || conv.title,
+          cs || conv.summary,
+          conv.workspace ?? '',
+          conv.filesTouched.join(' '),
+          conv.tags.join(' '),
+          previewRow?.body_preview ?? '',
+        );
+
+      this.db.exec('COMMIT');
+      this.vocabCache = null;
+      return true;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // --- Embeddings Persistence ---
+
+  public saveEmbedding(conversationId: string, model: string, textHash: string, vector: Float32Array): void {
+    const bytes = new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
+    this.db
+      .prepare(
+        `INSERT INTO embeddings (conversation_id, model, dim, text_hash, vector, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+           model = excluded.model,
+           dim = excluded.dim,
+           text_hash = excluded.text_hash,
+           vector = excluded.vector,
+           updated_at = excluded.updated_at`,
+      )
+      .run(conversationId, model, vector.length, textHash, bytes, Date.now());
+    this.embeddingCache = null;
+  }
+
+  public getEmbeddingHashes(model: string): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT conversation_id, text_hash FROM embeddings WHERE model = ?')
+      .all(model) as Array<{ conversation_id: string; text_hash: string }>;
+    const map = new Map<string, string>();
+    for (const r of rows) map.set(String(r.conversation_id), String(r.text_hash));
+    return map;
+  }
+
+  public getEmbeddingCount(): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS cnt FROM embeddings').get() as { cnt: number };
+    return Number(r?.cnt ?? 0);
+  }
+
+  private getEmbeddingsInMemory(): Map<string, Float32Array> {
+    if (this.embeddingCache) return this.embeddingCache;
+    const map = new Map<string, Float32Array>();
+    const rows = this.db
+      .prepare('SELECT conversation_id, dim, vector FROM embeddings')
+      .all() as Array<{ conversation_id: string; dim: number; vector: Uint8Array }>;
+    for (const r of rows) {
+      if (!r.vector) continue;
+      // Copy into an aligned ArrayBuffer so Float32Array view is always valid
+      const copy = new Uint8Array(r.vector.byteLength);
+      copy.set(r.vector);
+      map.set(String(r.conversation_id), new Float32Array(copy.buffer, 0, Number(r.dim)));
+    }
+    this.embeddingCache = map;
+    return map;
+  }
+
+  // --- List / Read / Outline ---
+
+  public listConversations(opts: ListOptions = {}): ConversationRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (!opts.includeCatalogOnly) clauses.push('has_body = 1');
+    if (!opts.includeSubagents) clauses.push('is_subagent = 0');
+    if (opts.source) {
+      clauses.push('source = ?');
+      params.push(opts.source);
+    } else {
+      clauses.push('mirror_of IS NULL');
+    }
+    if (opts.workspace) {
+      const norm = normalizeWorkspacePath(opts.workspace);
+      if (norm) {
+        clauses.push("LOWER(COALESCE(workspace, '')) LIKE ?");
+        params.push(`%${norm.toLowerCase()}%`);
+      }
+    }
+    if (typeof opts.sinceMs === 'number' && opts.sinceMs > 0) {
+      clauses.push('updated_at >= ?');
+      params.push(opts.sinceMs);
+    }
+    if (typeof opts.untilMs === 'number' && opts.untilMs > 0) {
+      clauses.push('updated_at <= ?');
+      params.push(opts.untilMs);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(opts.limit ?? 20, 1000));
+    const offset = Math.max(0, opts.offset ?? 0);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM conversations ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Record<string, unknown>[];
+
+    return rows.map(mapConversationRow);
+  }
+
+  public getConversation(idOrShortOrExternal: string): ConversationRow | null {
+    const key = idOrShortOrExternal.trim();
+    if (!key) return null;
+
+    const direct = this.db
+      .prepare('SELECT * FROM conversations WHERE id = ? OR short_id = ? ORDER BY has_body DESC, mirror_of IS NULL DESC LIMIT 1')
+      .get(key, key.toLowerCase()) as Record<string, unknown> | undefined;
+    if (direct) return mapConversationRow(direct);
+
+    const byExt = this.db
+      .prepare(
+        `SELECT * FROM conversations
+         WHERE external_id = ? OR external_id LIKE ? OR id LIKE ?
+         ORDER BY has_body DESC, mirror_of IS NULL DESC, updated_at DESC
+         LIMIT 1`,
+      )
+      .get(key, `${key}%`, `%${key}%`) as Record<string, unknown> | undefined;
+    return byExt ? mapConversationRow(byExt) : null;
+  }
+
+  public getConversationOutline(conversationId: string, maxTurns = 24): OutlineEntry[] {
+    const conv = this.getConversation(conversationId);
+    if (!conv) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT ordinal, role, content, tool_summary, created_at
+         FROM messages
+         WHERE conversation_id = ? AND role IN ('user', 'assistant')
+         ORDER BY ordinal ASC`,
+      )
+      .all(conv.id) as Array<{
+        ordinal: number;
+        role: string;
+        content: string;
+        tool_summary: string | null;
+        created_at: number;
+      }>;
+
+    const turns: OutlineEntry[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.role === 'user') {
+        const nextAsst = rows[i + 1]?.role === 'assistant' ? rows[i + 1] : null;
+        turns.push({
+          ordinal: Number(r.ordinal),
+          createdAt: Number(r.created_at),
+          userPreview: firstMeaningfulSentence(redactSecrets(String(r.content)), 95) || truncate(redactSecrets(String(r.content)), 95),
+          replyPreview: nextAsst
+            ? firstMeaningfulSentence(redactSecrets(String(nextAsst.content)), 95)
+            : '',
+          tools: nextAsst?.tool_summary ? truncate(redactSecrets(String(nextAsst.tool_summary)), 60) : null,
+        });
+      }
+    }
+
+    if (turns.length <= maxTurns) return turns;
+    // Sample evenly across start, middle, and end so the whole arc of mega-threads is visible
+    const headCount = Math.ceil(maxTurns * 0.4);
+    const tailCount = Math.floor(maxTurns * 0.45);
+    const midCount = maxTurns - headCount - tailCount;
+    const head = turns.slice(0, headCount);
+    const tail = turns.slice(turns.length - tailCount);
+    const mid: OutlineEntry[] = [];
+    const midStart = headCount;
+    const midEnd = turns.length - tailCount;
+    for (let k = 0; k < midCount; k++) {
+      const idx = midStart + Math.floor(((k + 0.5) * (midEnd - midStart)) / midCount);
+      if (turns[idx]) mid.push(turns[idx]);
+    }
+    return [...head, ...mid, ...tail];
+  }
+
+  public findBestOrdinalInConversation(conversationId: string, focusQuery: string): number | null {
+    const conv = this.getConversation(conversationId);
+    if (!conv || !focusQuery.trim()) return null;
+    const parsed = parseSearchQuery(focusQuery);
+    const expr = buildFtsExprFromTerms(parsed.phrases, parsed.terms, 'OR');
+    if (expr) {
+      try {
+        const row = this.db
+          .prepare(
+            `SELECT m.ordinal
+             FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH ? AND m.conversation_id = ?
+             ORDER BY bm25(messages_fts) ASC
+             LIMIT 1`,
+          )
+          .get(expr, conv.id) as { ordinal: number } | undefined;
+        if (row) return Number(row.ordinal);
+      } catch {
+        // fallback below
+      }
+    }
+    const like = `%${focusQuery.trim().toLowerCase()}%`;
+    const sub = this.db
+      .prepare('SELECT ordinal FROM messages WHERE conversation_id = ? AND LOWER(content) LIKE ? ORDER BY ordinal ASC LIMIT 1')
+      .get(conv.id, like) as { ordinal: number } | undefined;
+    return sub ? Number(sub.ordinal) : null;
+  }
+
+  public readConversation(opts: ReadOptions): {
+    conversation: ConversationRow;
+    messages: MessageRow[];
+    outline?: OutlineEntry[];
+    focusOrdinal?: number | null;
+    totalMessages: number;
+    returnedRange: { startOrdinal: number; endOrdinal: number };
+    truncated: boolean;
+  } | null {
+    const conv = this.getConversation(opts.conversationId);
+    if (!conv) return null;
+
+    if (opts.mode === 'outline') {
+      const outline = this.getConversationOutline(conv.id, Math.max(4, Math.min(opts.turnLimit ?? 24, 60)));
+      return {
+        conversation: conv,
+        messages: [],
+        outline,
+        totalMessages: conv.messageCount,
+        returnedRange: {
+          startOrdinal: outline[0]?.ordinal ?? 0,
+          endOrdinal: outline[outline.length - 1]?.ordinal ?? 0,
+        },
+        truncated: outline.length < conv.turnCount,
+      };
+    }
+
+    const allRows = this.db
+      .prepare(
+        `SELECT id, conversation_id, ordinal, role, content, tool_summary, model, created_at
+         FROM messages
+         WHERE conversation_id = ?
+         ${opts.includeTools ? '' : "AND role IN ('user', 'assistant')"}
+         ORDER BY ordinal ASC`,
+      )
+      .all(conv.id) as Record<string, unknown>[];
+
+    const totalMessages = allRows.length;
+    const limit = Math.max(1, Math.min(opts.turnLimit ? opts.turnLimit * 2 : 12, 120));
+
+    let focusOrdinal: number | null = typeof opts.around === 'number' ? opts.around : null;
+    if (focusOrdinal === null && opts.focus?.trim()) {
+      focusOrdinal = this.findBestOrdinalInConversation(conv.id, opts.focus);
+    }
+
+    let sliced: Record<string, unknown>[];
+    if (focusOrdinal !== null) {
+      const win = Math.max(1, Math.min(opts.window ?? Math.ceil(limit / 2), 20));
+      let idx = allRows.findIndex((r) => Number(r.ordinal) >= focusOrdinal!);
+      if (idx === -1) idx = Math.max(0, totalMessages - 1);
+      const start = Math.max(0, idx - win);
+      const end = Math.min(totalMessages, idx + win + 1);
+      sliced = allRows.slice(start, end);
+    } else if (opts.fromEnd) {
+      const offset = Math.max(0, opts.offset ?? 0);
+      const end = Math.max(0, totalMessages - offset);
+      const start = Math.max(0, end - limit);
+      sliced = allRows.slice(start, end);
+    } else {
+      const offset = Math.max(0, opts.offset ?? 0);
+      sliced = allRows.slice(offset, offset + limit);
+    }
+
+    const maxChars = Math.max(200, Math.min(opts.maxCharsPerMessage ?? 1000, 20000));
+    let truncated = sliced.length < totalMessages;
+    const messages: MessageRow[] = sliced.map((r) => {
+      const rawContent = redactSecrets(String(r.content ?? ''));
+      if (rawContent.length > maxChars) truncated = true;
+      return {
+        id: Number(r.id),
+        conversationId: String(r.conversation_id),
+        ordinal: Number(r.ordinal),
+        role: String(r.role) as MessageRow['role'],
+        content: truncate(rawContent, maxChars),
+        toolSummary: r.tool_summary ? truncate(redactSecrets(String(r.tool_summary)), 180) : null,
+        model: r.model ? String(r.model) : null,
+        createdAt: Number(r.created_at),
+      };
+    });
+
+    return {
+      conversation: conv,
+      messages,
+      focusOrdinal,
+      totalMessages,
+      returnedRange: {
+        startOrdinal: messages.length > 0 ? messages[0].ordinal : 0,
+        endOrdinal: messages.length > 0 ? messages[messages.length - 1].ordinal : 0,
+      },
+      truncated,
+    };
+  }
+
+  // --- Ultra-Fast Multi-Channel Hybrid RRF Search (FTS5 + Fuzzy + Concept + Optional Local ONNX Vectors) ---
+
+  private getMetaVocabulary(): Set<string> {
+    if (this.vocabCache) return this.vocabCache;
+    const vocab = new Set<string>();
+    const rows = this.db
+      .prepare('SELECT COALESCE(clean_title, title) AS t, COALESCE(clean_summary, summary) AS s, workspace, files_touched_json FROM conversations WHERE is_subagent = 0')
+      .all() as Array<{ t: string; s: string; workspace: string | null; files_touched_json: string }>;
+    for (const r of rows) {
+      for (const w of extractVocabWords(`${r.t} ${r.s} ${r.workspace ?? ''} ${r.files_touched_json}`)) {
+        vocab.add(w);
+      }
+    }
+    this.vocabCache = vocab;
+    return vocab;
+  }
+
+  public searchConversations(opts: SearchOptions): SearchHit[] {
+    const rawQuery = opts.query.trim();
+    if (!rawQuery) {
+      return this.listConversations({
+        source: opts.source,
+        workspace: opts.workspace,
+        sinceMs: opts.sinceMs,
+        untilMs: opts.untilMs,
+        limit: opts.limit ?? 6,
+        includeCatalogOnly: opts.includeCatalogOnly,
+        includeSubagents: opts.includeSubagents,
+      }).map((conversation) => ({ conversation, score: 1, snippets: [] }));
+    }
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 6, 50));
+    const parsed = parseSearchQuery(rawQuery);
+    const hits = this.runHybridRrfSearch(parsed, opts, limit);
+    if (hits.length === 0) {
+      return this.runSubstringFallback(rawQuery, opts, limit);
+    }
+    return hits;
+  }
+
+  private runHybridRrfSearch(
+    parsed: ReturnType<typeof parseSearchQuery>,
+    opts: SearchOptions,
+    limit: number,
+  ): SearchHit[] {
+    const { phrases, terms } = parsed;
+    if (phrases.length === 0 && terms.length === 0 && !opts.queryVector) return [];
+
+    const strictExpr = buildFtsExprFromTerms(phrases, terms, 'AND');
+    const relaxedExpr = buildFtsExprFromTerms(phrases, terms, 'OR');
+
+    // Only run JS Levenshtein vocab scan on query terms that have ZERO direct FTS hits (saves ~10ms on clean queries!)
+    const unmatchedTerms = terms.filter((t) => {
+      if (t.length < 4 || !/^[a-z0-9]+$/i.test(t)) return false;
+      const singleExpr = buildFtsExprFromTerms([], [t], 'OR');
+      try {
+        const hit = this.db
+          .prepare('SELECT 1 FROM conversations_fts WHERE conversations_fts MATCH ? LIMIT 1')
+          .get(singleExpr);
+        return !hit;
+      } catch {
+        return false;
+      }
+    });
+    const fuzzyTerms = unmatchedTerms.length > 0 ? findFuzzyVocabMatches(unmatchedTerms, this.getMetaVocabulary()) : [];
+    const fuzzyOrExpr =
+      fuzzyTerms.length > 0
+        ? buildFtsExprFromTerms(phrases, [...terms, ...fuzzyTerms], 'OR')
+        : relaxedExpr;
+
+    const conceptTerms = expandConceptTerms(terms);
+    const conceptExpr =
+      conceptTerms.length > 0
+        ? buildFtsExprFromTerms([], [...terms, ...fuzzyTerms, ...conceptTerms], 'OR')
+        : '';
+
+    const RRF_K = 40;
+    const rrfScores = new Map<string, number>();
+    const addRrf = (convId: string, rankZeroBased: number, weight: number) => {
+      const contrib = weight / (RRF_K + rankZeroBased + 1);
+      rrfScores.set(convId, (rrfScores.get(convId) ?? 0) + contrib);
+    };
+
+    const runMetaChannel = (expr: string, weight: number, maxRows = 50) => {
+      if (!expr) return;
+      try {
+        const rows = this.db
+          .prepare(
+            `SELECT conversation_id
+             FROM conversations_fts
+             WHERE conversations_fts MATCH ?
+             ORDER BY bm25(conversations_fts, 10.0, 5.0, 4.0, 3.0, 4.0, 1.0) ASC
+             LIMIT ?`,
+          )
+          .all(expr, maxRows) as Array<{ conversation_id: string }>;
+        rows.forEach((r, idx) => addRrf(String(r.conversation_id), idx, weight));
+      } catch {
+        // ignore FTS syntax edge cases
+      }
+    };
+
+    // Fast message ID ranking channel (NO snippet() computation on 180 rows — deferred to top-K winners only!)
+    const runMsgRankChannel = (expr: string, weight: number, maxRows = 90) => {
+      if (!expr) return;
+      try {
+        const rows = this.db
+          .prepare(
+            `SELECT m.conversation_id
+             FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH ?
+             ORDER BY bm25(messages_fts) ASC
+             LIMIT ?`,
+          )
+          .all(expr, maxRows) as Array<{ conversation_id: string }>;
+        const seen = new Set<string>();
+        let rank = 0;
+        for (const r of rows) {
+          const cid = String(r.conversation_id);
+          if (!seen.has(cid)) {
+            seen.add(cid);
+            addRrf(cid, rank++, weight);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    // Channel 1 & 2: Metadata strict AND + relaxed/fuzzy OR (~1ms!)
+    runMetaChannel(strictExpr, 2.2, 40);
+    if (fuzzyOrExpr && fuzzyOrExpr !== strictExpr) {
+      runMetaChannel(fuzzyOrExpr, 1.5, 70);
+    }
+
+    // Channel 3: Verbatim message ranking (strict AND + relaxed/fuzzy OR)
+    runMsgRankChannel(strictExpr, 1.8, 70);
+    if (fuzzyOrExpr && fuzzyOrExpr !== strictExpr) {
+      runMsgRankChannel(fuzzyOrExpr, 1.0, 80);
+    }
+
+    // Channel 4: Concept expansion on fast conversations_fts (~1ms)
+    if (conceptExpr) {
+      runMetaChannel(conceptExpr, 0.9, 50);
+    }
+
+    // Channel 5: Local ONNX Vector Cosine Similarity (<0.2ms in RAM when queryVector is provided!)
+    const vectorSims = new Map<string, number>();
+    if (opts.queryVector) {
+      const embMap = this.getEmbeddingsInMemory();
+      if (embMap.size > 0) {
+        const scored: Array<{ id: string; sim: number }> = [];
+        for (const [cid, vec] of embMap) {
+          if (vec.length !== opts.queryVector.length) continue;
+          const sim = dotProduct(opts.queryVector, vec);
+          if (sim >= 0.42) {
+            scored.push({ id: cid, sim });
+            vectorSims.set(cid, sim);
+          }
+        }
+        scored.sort((a, b) => b.sim - a.sim);
+        scored.slice(0, 35).forEach((s, idx) => {
+          // Strong semantic weight when vector similarity is genuinely high (>0.62)
+          const w = s.sim >= 0.65 ? 2.6 : s.sim >= 0.55 ? 1.8 : 1.0;
+          addRrf(s.id, idx, w);
+        });
+      }
+    }
+
+    if (rrfScores.size === 0) return [];
+
+    // Fetch candidate rows and score with length normalization + title/meta coverage + recency + workspace
+    const ids = Array.from(rrfScores.keys());
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT * FROM conversations WHERE id IN (${placeholders})`)
+      .all(...ids) as Record<string, unknown>[];
+
+    const filterWs = opts.workspace ? normalizeWorkspacePath(opts.workspace)?.toLowerCase() : null;
+    const boostWs = opts.boostWorkspace ? normalizeWorkspacePath(opts.boostWorkspace)?.toLowerCase() : null;
+    const now = Date.now();
+    const rawLower = parsed.raw.toLowerCase();
+    const allQueryTokens = [...phrases, ...terms];
+    const hasFuzzy = fuzzyTerms.length > 0;
+
+    const results: SearchHit[] = [];
+    for (const raw of rows) {
+      const conv = mapConversationRow(raw);
+      if (!opts.includeCatalogOnly && !conv.hasBody) continue;
+      if (!opts.includeSubagents && conv.isSubagent) continue;
+      if (opts.source) {
+        if (conv.source !== opts.source) continue;
+      } else if (conv.mirrorOf) {
+        continue;
+      }
+      if (filterWs && !(conv.workspace || '').toLowerCase().includes(filterWs)) continue;
+      if (typeof opts.sinceMs === 'number' && conv.updatedAt < opts.sinceMs) continue;
+      if (typeof opts.untilMs === 'number' && conv.updatedAt > opts.untilMs) continue;
+
+      let score = (rrfScores.get(conv.id) ?? 0) * 100;
+
+      // Length normalization: prevent 5,888-message mega-threads from hijacking focused chats
+      if (conv.messageCount > 30) {
+        score /= 1 + 0.45 * Math.log10(conv.messageCount / 20);
+      }
+
+      const displayTitle = conv.cleanTitle || conv.title;
+      const displaySummary = conv.cleanSummary || conv.summary;
+
+      if (allQueryTokens.length > 0) {
+        const titleCov = countTermCoverage(allQueryTokens, displayTitle, hasFuzzy) / allQueryTokens.length;
+        const metaText = `${displayTitle} ${displaySummary} ${conv.workspace ?? ''} ${conv.filesTouched.join(' ')}`;
+        const metaCov = countTermCoverage(allQueryTokens, metaText, hasFuzzy) / allQueryTokens.length;
+        const conceptCov =
+          conceptTerms.length > 0
+            ? Math.min(1, countTermCoverage(conceptTerms, `${displayTitle} ${displaySummary}`, false) / Math.max(2, allQueryTokens.length))
+            : 0;
+
+        if (displayTitle.toLowerCase().includes(rawLower) && rawLower.length >= 5) {
+          score *= 1.55;
+        }
+        score *= 0.6 + 0.65 * metaCov + 0.55 * titleCov + 0.35 * conceptCov;
+      }
+
+      // Bonus for high semantic vector cosine similarity
+      const vSim = vectorSims.get(conv.id);
+      if (vSim !== undefined && vSim >= 0.62) {
+        score *= 1 + (vSim - 0.55) * 1.1;
+      }
+
+      // Gentle recency boost (+20% decay)
+      if (conv.updatedAt > 0) {
+        const ageDays = Math.max(0, (now - conv.updatedAt) / (1000 * 60 * 60 * 24));
+        score *= 1 + 0.2 / (1 + ageDays / 14);
+      }
+
+      // Current workspace affinity boost (+30%)
+      if (boostWs && conv.workspace) {
+        const convWs = conv.workspace.toLowerCase();
+        if (convWs === boostWs || convWs.includes(boostWs) || boostWs.includes(convWs)) {
+          score *= 1.3;
+        }
+      }
+
+      if (!conv.hasBody) score *= 0.4;
+
+      results.push({
+        conversation: conv,
+        score: Math.round(score * 100) / 100,
+        snippets: [],
+      });
+    }
+
+    results.sort((a, b) => b.score - a.score || b.conversation.updatedAt - a.conversation.updatedAt);
+    const topSlice = results.slice(0, limit);
+
+    // Deferred snippet extraction: compute snippet() ONLY for the final top-K winners!
+    const snippetExpr = fuzzyOrExpr || strictExpr || conceptExpr;
+    if (topSlice.length > 0 && snippetExpr) {
+      this.attachTopSnippets(topSlice, snippetExpr, terms);
+    }
+
+    return topSlice;
+  }
+
+  private attachTopSnippets(hits: SearchHit[], matchExpr: string, queryTerms: string[]): void {
+    const bodyIds = hits.filter((h) => h.conversation.hasBody).map((h) => h.conversation.id);
+    if (bodyIds.length === 0) return;
+
+    const placeholders = bodyIds.map(() => '?').join(',');
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.conversation_id,
+                  m.ordinal,
+                  m.role,
+                  m.created_at,
+                  snippet(messages_fts, 0, '«', '»', '…', 16) AS snip
+           FROM messages_fts
+           JOIN messages m ON m.id = messages_fts.rowid
+           WHERE messages_fts MATCH ? AND m.conversation_id IN (${placeholders})
+           ORDER BY bm25(messages_fts) ASC
+           LIMIT ?`,
+        )
+        .all(matchExpr, ...bodyIds, bodyIds.length * 4) as Array<{
+          conversation_id: string;
+          ordinal: number;
+          role: string;
+          created_at: number;
+          snip: string;
+        }>;
+
+      const byConv = new Map<string, Array<{ role: string; ordinal: number; snippet: string; createdAt: number; cov: number }>>();
+      for (const r of rows) {
+        const cid = String(r.conversation_id);
+        const list = byConv.get(cid) ?? [];
+        if (list.some((x) => x.ordinal === Number(r.ordinal))) continue;
+        const cleanSnip = redactSecrets(String(r.snip ?? '').replace(/\s+/g, ' ').trim());
+        list.push({
+          role: String(r.role),
+          ordinal: Number(r.ordinal),
+          snippet: truncate(cleanSnip, 130),
+          createdAt: Number(r.created_at ?? 0),
+          cov: countTermCoverage(queryTerms, cleanSnip, false),
+        });
+        byConv.set(cid, list);
+      }
+
+      for (const h of hits) {
+        const list = byConv.get(h.conversation.id);
+        if (list && list.length > 0) {
+          list.sort((a, b) => b.cov - a.cov);
+          h.snippets = list.slice(0, 2).map(({ role, ordinal, snippet, createdAt }) => ({
+            role,
+            ordinal,
+            snippet,
+            createdAt,
+          }));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private runSubstringFallback(rawQuery: string, opts: SearchOptions, limit: number): SearchHit[] {
+    const like = `%${rawQuery.toLowerCase()}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT c.*
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id
+         WHERE LOWER(COALESCE(c.clean_title, c.title)) LIKE ?
+            OR LOWER(COALESCE(c.clean_summary, c.summary)) LIKE ?
+            OR LOWER(COALESCE(c.workspace, '')) LIKE ?
+            OR LOWER(COALESCE(m.content, '')) LIKE ?
+         ORDER BY c.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(like, like, like, like, limit * 2) as Record<string, unknown>[];
+
+    const filterWs = opts.workspace ? normalizeWorkspacePath(opts.workspace)?.toLowerCase() : null;
+    const out: SearchHit[] = [];
+    for (const raw of rows) {
+      const conv = mapConversationRow(raw);
+      if (!opts.includeCatalogOnly && !conv.hasBody) continue;
+      if (!opts.includeSubagents && conv.isSubagent) continue;
+      if (opts.source) {
+        if (conv.source !== opts.source) continue;
+      } else if (conv.mirrorOf) {
+        continue;
+      }
+      if (filterWs && !(conv.workspace || '').toLowerCase().includes(filterWs)) continue;
+      out.push({ conversation: conv, score: 0.5, snippets: [] });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  // --- Persistent Curated Memory Layer ---
+
+  public saveMemory(input: {
+    key: string;
+    title: string;
+    content: string;
+    category?: MemoryNote['category'];
+    workspace?: string | null;
+    tags?: string[];
+    sourceConversationId?: string | null;
+  }): MemoryNote {
+    const now = Date.now();
+    const key = input.key.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-');
+    const existing = this.db
+      .prepare('SELECT id, created_at FROM memories WHERE mem_key = ?')
+      .get(key) as { id: string; created_at: number } | undefined;
+
+    const id = existing ? existing.id : `mem:${key}`;
+    const createdAt = existing ? Number(existing.created_at) : now;
+    const ws = normalizeWorkspacePath(input.workspace);
+    const tags = input.tags ?? [];
+    const category = input.category ?? 'fact';
+    const title = redactSecrets(input.title.trim());
+    const content = redactSecrets(input.content.trim());
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO memories (id, mem_key, title, content, category, workspace, tags_json, source_conversation_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(mem_key) DO UPDATE SET
+             title = excluded.title,
+             content = excluded.content,
+             category = excluded.category,
+             workspace = excluded.workspace,
+             tags_json = excluded.tags_json,
+             source_conversation_id = COALESCE(excluded.source_conversation_id, memories.source_conversation_id),
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          id,
+          key,
+          title,
+          content,
+          category,
+          ws,
+          JSON.stringify(tags),
+          input.sourceConversationId ?? null,
+          createdAt,
+          now,
+        );
+
+      this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id);
+      this.db
+        .prepare(
+          'INSERT INTO memories_fts (memory_id, mem_key, title, content, workspace, tags) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(id, key, title, content, ws ?? '', tags.join(' '));
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const note: MemoryNote = {
+      id,
+      key,
+      title,
+      content,
+      category,
+      workspace: ws,
+      tags,
+      sourceConversationId: input.sourceConversationId ?? null,
+      createdAt,
+      updatedAt: now,
+    };
+
+    this.exportMemoryMarkdown();
+    return note;
+  }
+
+  public deleteMemory(keyOrId: string): boolean {
+    const row = this.db
+      .prepare('SELECT id FROM memories WHERE mem_key = ? OR id = ? LIMIT 1')
+      .get(keyOrId, keyOrId) as { id: string } | undefined;
+    if (!row) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM memories WHERE id = ?').run(row.id);
+      this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(row.id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.exportMemoryMarkdown();
+    return true;
+  }
+
+  public deleteMemoriesByTag(tag: string): number {
+    const rows = this.db
+      .prepare("SELECT id FROM memories WHERE tags_json LIKE ?")
+      .all(`%"${tag}"%`) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delM = this.db.prepare('DELETE FROM memories WHERE id = ?');
+      const delF = this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?');
+      for (const r of rows) {
+        delM.run(r.id);
+        delF.run(r.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.exportMemoryMarkdown();
+    return rows.length;
+  }
+
+  public listMemories(opts?: { query?: string; category?: string; workspace?: string; limit?: number }): MemoryNote[] {
+    const limit = Math.max(1, Math.min(opts?.limit ?? 30, 100));
+    const q = opts?.query?.trim();
+
+    if (q) {
+      const ftsQ = buildFtsQuery(q, 'OR');
+      if (ftsQ) {
+        try {
+          const rows = this.db
+            .prepare(
+              `SELECT m.*
+               FROM memories_fts f
+               JOIN memories m ON m.id = f.memory_id
+               WHERE memories_fts MATCH ?
+               ORDER BY bm25(memories_fts, 4.0, 6.0, 2.0, 3.0, 4.0) ASC, m.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQ, limit) as Record<string, unknown>[];
+          if (rows.length > 0) return rows.map(mapMemoryRow);
+        } catch {
+          // fallback below
+        }
+      }
+    }
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.category) {
+      clauses.push('category = ?');
+      params.push(opts.category);
+    }
+    if (opts?.workspace) {
+      const ws = normalizeWorkspacePath(opts.workspace);
+      if (ws) {
+        clauses.push('(workspace IS NULL OR LOWER(workspace) LIKE ?)');
+        params.push(`%${ws.toLowerCase()}%`);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM memories ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, limit) as Record<string, unknown>[];
+    return rows.map(mapMemoryRow);
+  }
+
+  public exportMemoryMarkdown(targetPath?: string): void {
+    try {
+      const outPath = targetPath ?? path.join(path.dirname(this.dbPath), 'MEMORY.md');
+      const notes = this.listMemories({ limit: 100 });
+      const stats = this.getStats();
+
+      const lines: string[] = [
+        '# t3Memory — Cross-Agent Persistent Memory',
+        '',
+        `> Auto-synced from \`${this.dbPath}\` (${stats.withBody} readable conversations, ${stats.embeddings} semantic vectors).`,
+        '',
+      ];
+
+      if (notes.length === 0) {
+        lines.push('_No curated memory notes saved yet._', '');
+      } else {
+        const byCat = new Map<string, MemoryNote[]>();
+        for (const n of notes) {
+          const list = byCat.get(n.category) ?? [];
+          list.push(n);
+          byCat.set(n.category, list);
+        }
+        for (const [cat, list] of byCat) {
+          lines.push(`## ${cat.charAt(0).toUpperCase() + cat.slice(1)}s`, '');
+          for (const n of list) {
+            const meta = [n.workspace ? `workspace: \`${n.workspace}\`` : null, `updated: ${formatIsoDate(n.updatedAt)}`]
+              .filter(Boolean)
+              .join(' | ');
+            lines.push(`- **${n.title}** (\`${n.key}\`${meta ? ` — ${meta}` : ''}): ${n.content}`);
+          }
+          lines.push('');
+        }
+      }
+
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, lines.join('\n'), 'utf8');
+    } catch {
+      // non-fatal
+    }
+  }
+
+  public getStats(): {
+    conversations: number;
+    withBody: number;
+    catalogOnly: number;
+    messages: number;
+    memories: number;
+    embeddings: number;
+    bySource: Record<string, { total: number; withBody: number; latestAt: number }>;
+  } {
+    const totals = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN has_body = 1 THEN 1 ELSE 0 END) AS with_body,
+                SUM(CASE WHEN has_body = 0 THEN 1 ELSE 0 END) AS catalog_only
+         FROM conversations WHERE is_subagent = 0 AND mirror_of IS NULL`,
+      )
+      .get() as { total: number; with_body: number | null; catalog_only: number | null };
+
+    const msgCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get() as { cnt: number };
+    const memCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM memories').get() as { cnt: number };
+    const embCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM embeddings').get() as { cnt: number };
+
+    const sourceRows = this.db
+      .prepare(
+        `SELECT source,
+                COUNT(*) AS total,
+                SUM(CASE WHEN has_body = 1 THEN 1 ELSE 0 END) AS with_body,
+                MAX(updated_at) AS latest_at
+         FROM conversations
+         WHERE is_subagent = 0
+         GROUP BY source
+         ORDER BY with_body DESC, total DESC`,
+      )
+      .all() as Array<{ source: string; total: number; with_body: number | null; latest_at: number | null }>;
+
+    const bySource: Record<string, { total: number; withBody: number; latestAt: number }> = {};
+    for (const r of sourceRows) {
+      bySource[r.source] = {
+        total: Number(r.total),
+        withBody: Number(r.with_body ?? 0),
+        latestAt: Number(r.latest_at ?? 0),
+      };
+    }
+
+    return {
+      conversations: Number(totals.total ?? 0),
+      withBody: Number(totals.with_body ?? 0),
+      catalogOnly: Number(totals.catalog_only ?? 0),
+      messages: Number(msgCnt.cnt ?? 0),
+      memories: Number(memCnt.cnt ?? 0),
+      embeddings: Number(embCnt.cnt ?? 0),
+      bySource,
+    };
+  }
+}
+
+export function buildFtsQuery(raw: string, combinator: 'AND' | 'OR' = 'AND'): string {
+  const parsed = parseSearchQuery(raw);
+  return buildFtsExprFromTerms(parsed.phrases, parsed.terms, combinator);
+}
+
+function mapConversationRow(row: Record<string, unknown>): ConversationRow {
+  const source = String(row.source) as AgentSource;
+  const externalId = String(row.external_id);
+  const shortId = row.short_id ? String(row.short_id) : makeShortId(source, externalId);
+  return {
+    id: String(row.id),
+    shortId,
+    source,
+    externalId,
+    hostId: String(row.host_id ?? 'local'),
+    title: String(row.title ?? ''),
+    summary: String(row.summary ?? ''),
+    cleanTitle: row.clean_title ? String(row.clean_title) : null,
+    cleanSummary: row.clean_summary ? String(row.clean_summary) : null,
+    workspace: row.workspace ? String(row.workspace) : null,
+    gitBranch: row.git_branch ? String(row.git_branch) : null,
+    model: row.model ? String(row.model) : null,
+    filesTouched: safeParseStringArray(row.files_touched_json),
+    tags: safeParseStringArray(row.tags_json),
+    hasBody: Number(row.has_body) === 1,
+    isSubagent: Number(row.is_subagent) === 1,
+    mirrorOf: row.mirror_of ? String(row.mirror_of) : null,
+    turnCount: Number(row.turn_count ?? 0),
+    messageCount: Number(row.message_count ?? 0),
+    charCount: Number(row.char_count ?? 0),
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+    sourcePath: String(row.source_path ?? ''),
+  };
+}
+
+function mapMemoryRow(row: Record<string, unknown>): MemoryNote {
+  return {
+    id: String(row.id),
+    key: String(row.mem_key),
+    title: String(row.title),
+    content: String(row.content),
+    category: String(row.category) as MemoryNote['category'],
+    workspace: row.workspace ? String(row.workspace) : null,
+    tags: safeParseStringArray(row.tags_json),
+    sourceConversationId: row.source_conversation_id ? String(row.source_conversation_id) : null,
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+  };
+}
+
+function safeParseStringArray(val: unknown): string[] {
+  if (typeof val !== 'string') return [];
+  try {
+    const arr = JSON.parse(val);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}

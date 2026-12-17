@@ -1,0 +1,444 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { T3MemoryDatabase } from '../db/database.js';
+import { formatConversationList, formatMemories, formatSearchHits, startMcpServer } from '../mcp/server.js';
+import {
+  APP_NAME,
+  APP_VERSION,
+  getConfigPath,
+  getDataDir,
+  getHomeDir,
+  getMemoryMarkdownPath,
+  loadConfig,
+  saveConfig,
+} from '../shared/config.js';
+import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
+import type { AgentSource, ExtraImportSource, MemoryNote } from '../shared/types.js';
+import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
+import { T3MemoryEngine } from '../sync/engine.js';
+
+const RULE_START = '<!-- t3memory:start -->';
+const RULE_END = '<!-- t3memory:end -->';
+
+const GLOBAL_RULE_BLOCK = `${RULE_START}
+## Cross-Agent History & Memory (t3Memory)
+
+You have the \`t3memory\` MCP server with unified, auto-synced access to the user's previous conversations across **Codex, Claude Code, Antigravity, T3 Code, OpenCode**, and imported chat archives, plus persistent cross-agent memory.
+
+- Whenever the user references prior chats, past projects, machine setups, preferences, or "what we did before", call \`t3memory\` proactively instead of guessing or asking them to repeat context.
+- Fast lookup pattern (1–2 calls):
+  1. \`search({ query, boostWorkspace })\` or \`list({ source?, workspace?, limit? })\` to scan titles, summaries, and highlighted snippets.
+  2. \`read({ id, turnLimit, fromEnd, maxCharsPerMessage })\` to pull clean dialogue from the best match.
+  3. \`context({ workspace, topic })\` for a one-shot project/topic briefing (saved memories + past threads).
+  4. \`memory({ action: "save", ... })\` when you discover durable preferences, architecture decisions, or machine setups worth remembering across agents.
+${RULE_END}`;
+
+function parseFlags(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith('--')) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function upsertMarkedBlock(filePath: string, block: string, remove = false): 'updated' | 'removed' | 'unchanged' {
+  const exists = fs.existsSync(filePath);
+  const current = exists ? fs.readFileSync(filePath, 'utf8') : '';
+  const startIdx = current.indexOf(RULE_START);
+  const endIdx = current.indexOf(RULE_END);
+
+  if (remove) {
+    if (startIdx === -1 || endIdx === -1) return 'unchanged';
+    const next = (current.slice(0, startIdx).trimEnd() + '\n\n' + current.slice(endIdx + RULE_END.length).trimStart()).trim();
+    if (!next) {
+      fs.unlinkSync(filePath);
+    } else {
+      fs.writeFileSync(filePath, next + '\n', 'utf8');
+    }
+    return 'removed';
+  }
+
+  let next: string;
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    next = current.slice(0, startIdx) + block + current.slice(endIdx + RULE_END.length);
+  } else {
+    next = current.trim() ? `${current.trimEnd()}\n\n${block}\n` : `${block}\n`;
+  }
+
+  if (next === current) return 'unchanged';
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, next, 'utf8');
+  return 'updated';
+}
+
+function printHelp(): void {
+  console.log(`${APP_NAME} v${APP_VERSION} — Unified Cross-Agent Conversation History & Memory
+
+USAGE
+  t3memory <command> [args] [flags]
+
+COMMANDS
+  mcp                                  Start stdio MCP server (used by T3 Code / Claude / Codex / Antigravity)
+  sync [--force] [--source <name>]     Sync conversations from Codex, Claude Code, Antigravity, T3 Code, OpenCode + imports
+  status                               Show indexed stats by source, database path, and configured extra sources
+  list [--source <src>] [--workspace <p>] [--when today|yesterday|this-week|7d] [--limit N] [--all]
+                                       List recent conversations with summaries
+  search <query> [--source <src>] [--workspace <p>] [--when ...] [--limit N] [--no-vectors] [--all]
+                                       Hybrid FTS5 + local ONNX vector search across all conversations
+  read <id> [--mode outline|messages] [--around N] [--focus <q>] [--turns N] [--from-end] [--max-chars N]
+                                       Read a conversation cleanly (supports short IDs like c:a1b2c3d4)
+  context [--workspace <p>] [--topic <t>] [--limit N]
+                                       One-shot briefing (saved memories + matching past chats)
+  embed [--force]                      Build/update local ONNX semantic vectors (~768 KB in SQLite)
+  dream [--llm] [--backend auto|codex|claude|ollama]
+                                       Consolidate active projects/hosts/footprint (use --llm for AI-cleaned titles/summaries & profile)
+  remember <key> <title> <content> [--category fact|preference|project|machine|decision|workflow] [--workspace <p>]
+                                       Save a durable cross-agent memory note
+  memories [--query <q>]               List or search saved memory notes
+  setup-rules [--remove]               Install (or remove) global t3Memory instructions for Claude Code, Codex, and Antigravity
+  help                                 Show this help`);
+}
+
+export async function runCli(argv: string[]): Promise<void> {
+  const [cmd = 'help', ...rest] = argv;
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    printHelp();
+    return;
+  }
+  if (cmd === '--version' || cmd === '-v') {
+    console.log(`${APP_NAME} ${APP_VERSION}`);
+    return;
+  }
+  if (cmd === 'mcp') {
+    await startMcpServer();
+    return;
+  }
+
+  const { positionals, flags } = parseFlags(rest);
+
+  if (cmd === 'setup-rules') {
+    const home = getHomeDir();
+    const remove = Boolean(flags.remove);
+    const targets = [
+      path.join(home, '.claude', 'CLAUDE.md'),
+      path.join(home, '.codex', 'AGENTS.md'),
+      path.join(home, '.gemini', 'config', 'GEMINI.md'),
+    ];
+    for (const t of targets) {
+      const status = upsertMarkedBlock(t, GLOBAL_RULE_BLOCK, remove);
+      console.log(`  [${status}] ${t}`);
+    }
+    return;
+  }
+
+  const db = new T3MemoryDatabase();
+  const engine = new T3MemoryEngine(db);
+
+  try {
+    if (cmd === 'sync') {
+      const sourceFlag = typeof flags.source === 'string' ? [flags.source as AgentSource] : undefined;
+      const rep = engine.syncAll({ force: Boolean(flags.force), sources: sourceFlag });
+      console.log(`Synced in ${rep.durationMs}ms:`);
+      for (const [name, s] of Object.entries(rep.sources)) {
+        const errPart = s.errors.length > 0 ? ` | errors: ${s.errors.join('; ')}` : '';
+        console.log(`  - ${name}: discovered=${s.discovered}, imported=${s.imported}, skipped=${s.skipped}${errPart}`);
+      }
+      console.log(
+        `Totals: ${rep.totals.withBody} readable conversations (${rep.totals.conversations} total), ${rep.totals.messages} messages, ${rep.totals.memories} memories`,
+      );
+      return;
+    }
+
+    if (cmd === 'status') {
+      const stats = db.getStats();
+      const cfg = loadConfig();
+      console.log(`${APP_NAME} v${APP_VERSION}`);
+      console.log(`Database:      ${db.dbPath}`);
+      console.log(`Config:        ${getConfigPath()}`);
+      console.log(`Memory mirror: ${getMemoryMarkdownPath()}`);
+      console.log(`Conversations: ${stats.withBody} readable, ${stats.catalogOnly} catalog-only (${stats.conversations} total)`);
+      console.log(`Messages:      ${stats.messages}`);
+      console.log(`Vectors:       ${stats.embeddings}`);
+      console.log(`Memories:      ${stats.memories}`);
+      console.log('\nBy source:');
+      for (const [src, info] of Object.entries(stats.bySource)) {
+        console.log(`  - ${src.padEnd(13)} ${String(info.withBody).padStart(4)} readable / ${String(info.total).padStart(4)} total  (latest: ${formatIsoDate(info.latestAt)})`);
+      }
+      if (cfg.extraSources.length > 0) {
+        console.log('\nConfigured extra sources:');
+        for (const e of cfg.extraSources) {
+          console.log(`  - [${e.kind}] ${e.id}: ${e.path}`);
+        }
+      }
+      return;
+    }
+
+    if (cmd === 'list') {
+      if (!flags['no-sync']) engine.ensureFresh(true);
+      const range = typeof flags.when === 'string' ? parseRelativeTimeRange(flags.when) : {};
+      const rows = db.listConversations({
+        source: typeof flags.source === 'string' ? (flags.source as AgentSource) : undefined,
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+        sinceMs: typeof flags.since === 'string' ? parseTimestampMs(flags.since) : range.sinceMs,
+        untilMs: range.untilMs,
+        limit: typeof flags.limit === 'string' ? Number(flags.limit) : 15,
+        offset: typeof flags.offset === 'string' ? Number(flags.offset) : 0,
+        includeCatalogOnly: Boolean(flags.all),
+      });
+      console.log(formatConversationList(rows, `Recent conversations (${rows.length}):`, { full: Boolean(flags.full) }));
+      return;
+    }
+
+    if (cmd === 'search') {
+      const query = positionals.join(' ').trim();
+      if (!query) {
+        console.error('Usage: t3memory search <query> [--source <src>] [--workspace <path>] [--when ...] [--limit N]');
+        process.exitCode = 1;
+        return;
+      }
+      if (!flags['no-sync']) engine.ensureFresh(true);
+      const range = typeof flags.when === 'string' ? parseRelativeTimeRange(flags.when) : {};
+      const hits = await engine.searchHybrid({
+        query,
+        useVectors: !flags['no-vectors'],
+        source: typeof flags.source === 'string' ? (flags.source as AgentSource) : undefined,
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+        boostWorkspace: typeof flags['boost-workspace'] === 'string' ? flags['boost-workspace'] : undefined,
+        sinceMs: typeof flags.since === 'string' ? parseTimestampMs(flags.since) : range.sinceMs,
+        untilMs: range.untilMs,
+        limit: typeof flags.limit === 'string' ? Number(flags.limit) : 8,
+        includeCatalogOnly: Boolean(flags.all),
+      });
+      console.log(formatSearchHits(hits, query, { full: Boolean(flags.full) }));
+      return;
+    }
+
+    if (cmd === 'read') {
+      const id = positionals[0];
+      if (!id) {
+        console.error('Usage: t3memory read <id> [--mode outline|messages] [--around N] [--focus <q>] [--turns N] [--from-end]');
+        process.exitCode = 1;
+        return;
+      }
+      const mode = flags.mode === 'outline' ? 'outline' : 'messages';
+      const res = db.readConversation({
+        conversationId: id,
+        mode,
+        around: typeof flags.around === 'string' ? Number(flags.around) : undefined,
+        window: typeof flags.window === 'string' ? Number(flags.window) : undefined,
+        focus: typeof flags.focus === 'string' ? flags.focus : undefined,
+        turnLimit: typeof flags.turns === 'string' ? Number(flags.turns) : mode === 'outline' ? 24 : 10,
+        offset: typeof flags.offset === 'string' ? Number(flags.offset) : 0,
+        fromEnd: Boolean(flags['from-end']),
+        maxCharsPerMessage: typeof flags['max-chars'] === 'string' ? Number(flags['max-chars']) : 1400,
+      });
+      if (!res) {
+        console.error(`Conversation not found: ${id}`);
+        process.exitCode = 1;
+        return;
+      }
+      const c = res.conversation;
+      console.log(`# [${c.source}] ${c.cleanTitle || c.title}`);
+      console.log(`id: ${c.shortId} (${c.id}) | updated: ${formatIsoDate(c.updatedAt)} | workspace: ${c.workspace ?? 'none'}`);
+      if (mode === 'outline' && res.outline) {
+        console.log(`outline: ${res.outline.length}/${c.turnCount} user turns\n`);
+        for (const o of res.outline) {
+          console.log(`#${o.ordinal} (${formatIsoDate(o.createdAt)}) U: ${o.userPreview}`);
+          if (o.replyPreview) console.log(`   A: ${o.replyPreview}`);
+        }
+        return;
+      }
+      console.log(`showing ${res.messages.length} of ${res.totalMessages} messages\n`);
+      for (const m of res.messages) {
+        const toolTag = m.toolSummary ? ` [tools: ${m.toolSummary}]` : '';
+        console.log(`### [${m.ordinal}] ${m.role.toUpperCase()} (${formatIsoDate(m.createdAt)})${toolTag}`);
+        console.log(m.content);
+        console.log('');
+      }
+      return;
+    }
+
+    if (cmd === 'context') {
+      const ctx = await engine.getProjectContext({
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : process.cwd(),
+        topic: typeof flags.topic === 'string' ? flags.topic : positionals.join(' ') || undefined,
+        limit: typeof flags.limit === 'string' ? Number(flags.limit) : 5,
+      });
+      if (ctx.memories.length > 0) {
+        console.log('## Saved Memories\n');
+        console.log(formatMemories(ctx.memories));
+        console.log('');
+      }
+      if (ctx.workspaceConversations.length > 0) {
+        console.log(formatConversationList(ctx.workspaceConversations, `## Workspace Conversations (${ctx.workspace})`));
+        console.log('');
+      }
+      if (ctx.topicMatches.length > 0) {
+        console.log(formatSearchHits(ctx.topicMatches, ctx.topic || ctx.workspace || ''));
+      }
+      return;
+    }
+
+    if (cmd === 'embed') {
+      const rep = await engine.syncEmbeddings({ force: Boolean(flags.force) });
+      if (rep.error) {
+        console.error(`Embedding error: ${rep.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(
+        `Embedded ${rep.embedded} conversation(s) (skipped ${rep.skipped}/${rep.totalEligible}) using ${rep.model} in ${rep.durationMs}ms.`,
+      );
+      return;
+    }
+
+    if (cmd === 'import') {
+      const kind = positionals[0] as ExtraImportSource['kind'] | undefined;
+      const targetPath = positionals[1];
+      const validKinds: ExtraImportSource['kind'][] = ['codex-dir', 'claude-dir', 'chatgpt-export', 'markdown-dir'];
+      if (!kind || !validKinds.includes(kind) || !targetPath) {
+        console.error('Usage: t3memory import <codex-dir|claude-dir|chatgpt-export|markdown-dir> <path> [--label <name>]');
+        process.exitCode = 1;
+        return;
+      }
+      const resolved = path.resolve(targetPath);
+      if (!fs.existsSync(resolved)) {
+        console.error(`Path does not exist: ${resolved}`);
+        process.exitCode = 1;
+        return;
+      }
+      const label =
+        typeof flags.label === 'string'
+          ? flags.label
+          : path.basename(resolved).replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase() || kind;
+      const cfg = loadConfig();
+      const id = `${kind}-${label}`;
+      cfg.extraSources = cfg.extraSources.filter((s) => s.id !== id && path.resolve(s.path) !== resolved);
+      cfg.extraSources.push({ id, kind, path: resolved, label });
+      saveConfig(cfg);
+      console.log(`Added extra source "${id}" (${kind} -> ${resolved}). Syncing...`);
+      const rep = engine.syncAll({ force: Boolean(flags.force) });
+      const res = rep.sources[`extra:${id}`];
+      if (res) {
+        console.log(`Imported: discovered=${res.discovered}, imported=${res.imported}, skipped=${res.skipped}`);
+        if (res.errors.length > 0) console.log(`Errors: ${res.errors.join('; ')}`);
+      }
+      return;
+    }
+
+    if (cmd === 'dream') {
+      engine.ensureFresh(true);
+      const useLlm = Boolean(flags.llm);
+      const backend = (typeof flags.backend === 'string' ? flags.backend : 'auto') as 'auto' | 'codex' | 'claude' | 'ollama';
+      const rep = useLlm
+        ? await runLlmDreamConsolidation(db, { backend })
+        : runLocalDreamConsolidation(db);
+      console.log(
+        `Dream (${rep.mode}${rep.backend ? `:${rep.backend}` : ''}) consolidated ${rep.memoriesSaved} memories, cleaned ${rep.conversationsCleaned} titles/summaries (${rep.projectsDetected} projects, ${rep.remoteHostsDetected} remote hosts) -> ${getMemoryMarkdownPath()}`,
+      );
+      for (const k of rep.keys) console.log(`  - ${k}`);
+      if (rep.warnings.length > 0) console.log(`Warnings: ${rep.warnings.join('; ')}`);
+      return;
+    }
+
+    if (cmd === 'sync-remote') {
+      const sshHost = positionals[0];
+      if (!sshHost) {
+        console.error('Usage: t3memory sync-remote <ssh-host> [--label <name>] [--remote-dir ~/.codex]');
+        process.exitCode = 1;
+        return;
+      }
+      const label =
+        typeof flags.label === 'string'
+          ? flags.label
+          : sshHost.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
+      const remoteDir = typeof flags['remote-dir'] === 'string' ? flags['remote-dir'] : '~/.codex';
+      const localCache = path.join(getDataDir(), 'remotes', label, 'codex');
+      fs.mkdirSync(localCache, { recursive: true });
+
+      const filesToPull = ['thread_history_1.sqlite', 'state_5.sqlite', 'session_index.jsonl'];
+      let pulled = 0;
+      for (const f of filesToPull) {
+        const res = spawnSync('scp', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', `${sshHost}:${remoteDir}/${f}`, path.join(localCache, f)], {
+          stdio: 'pipe',
+          encoding: 'utf8',
+        });
+        if (res.status === 0) {
+          pulled++;
+          console.log(`  [pulled] ${sshHost}:${remoteDir}/${f}`);
+        } else {
+          console.log(`  [skip]   ${f} (${(res.stderr || 'not found').trim().split('\n')[0]})`);
+        }
+      }
+      if (pulled === 0) {
+        console.error(`Failed to pull any Codex files from ${sshHost}:${remoteDir}. Check SSH/Tailscale access.`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const cfg = loadConfig();
+      const id = `codex-dir-${label}`;
+      cfg.extraSources = cfg.extraSources.filter((s) => s.id !== id && path.resolve(s.path) !== path.resolve(localCache));
+      cfg.extraSources.push({ id, kind: 'codex-dir', path: localCache, label });
+      saveConfig(cfg);
+
+      const rep = engine.syncAll({ force: true });
+      const s = rep.sources[`extra:${id}`];
+      console.log(`Synced remote "${label}": discovered=${s?.discovered ?? 0}, imported=${s?.imported ?? 0}`);
+      return;
+    }
+
+    if (cmd === 'remember') {
+      const [key, title, ...contentParts] = positionals;
+      const content = contentParts.join(' ').trim();
+      if (!key || !title || !content) {
+        console.error('Usage: t3memory remember <key> <title> <content> [--category fact|preference|project|machine|decision|workflow]');
+        process.exitCode = 1;
+        return;
+      }
+      const note = db.saveMemory({
+        key,
+        title,
+        content,
+        category: (typeof flags.category === 'string' ? flags.category : 'fact') as MemoryNote['category'],
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : null,
+      });
+      console.log(`Saved memory "${note.title}" (${note.key}) -> ${getMemoryMarkdownPath()}`);
+      return;
+    }
+
+    if (cmd === 'memories') {
+      const notes = db.listMemories({
+        query: typeof flags.query === 'string' ? flags.query : positionals.join(' ') || undefined,
+        category: typeof flags.category === 'string' ? flags.category : undefined,
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+      });
+      console.log(formatMemories(notes));
+      return;
+    }
+
+    console.error(`Unknown command: ${cmd}\nRun "t3memory help" for usage.`);
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+}

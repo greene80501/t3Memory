@@ -1,0 +1,133 @@
+export type AgentSource =
+  | 'codex'
+  | 'claude-code'
+  | 'antigravity'
+  | 't3code'
+  | 'opencode'
+  | 'chatgpt'
+  | 'custom';
+
+export interface ImportedMessage {
+  ordinal: number;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  createdAt: number; // unix ms
+  toolSummary?: string | null;
+  model?: string | null;
+}
+
+export interface ImportedConversation {
+  id: string; // canonical: "<source>:<externalId>"
+  source: AgentSource;
+  externalId: string;
+  hostId: string; // "local", "remote-control:...", "chatgpt", etc.
+  title: string;
+  summary: string;
+  workspace: string | null;
+  gitBranch: string | null;
+  model: string | null;
+  filesTouched: string[];
+  tags: string[];
+  hasBody: boolean;
+  isSubagent: boolean;
+  mirrorOf?: string | null;
+  createdAt: number; // unix ms
+  updatedAt: number; // unix ms
+  sourcePath: string;
+  sourceMtimeMs: number;
+  messages: ImportedMessage[];
+}
+
+export interface ConversationRow {
+  id: string;
+  shortId: string;
+  source: AgentSource;
+  externalId: string;
+  hostId: string;
+  title: string;
+  summary: string;
+  cleanTitle: string | null;
+  cleanSummary: string | null;
+  workspace: string | null;
+  gitBranch: string | null;
+  model: string | null;
+  filesTouched: string[];
+  tags: string[];
+  hasBody: boolean;
+  isSubagent: boolean;
+  mirrorOf: string | null;
+  turnCount: number;
+  messageCount: number;
+  charCount: number;
+  createdAt: number;
+  updatedAt: number;
+  sourcePath: string;
+}
+
+export interface MessageRow {
+  id: number;
+  conversationId: string;
+  ordinal: number;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  toolSummary: string | null;
+  model: string | null;
+  createdAt: number;
+}
+
+export interface SearchHit {
+  conversation: ConversationRow;
+  score: number;
+  snippets: Array<{
+    role: string;
+    ordinal: number;
+    snippet: string;
+    createdAt: number;
+  }>;
+}
+
+export interface MemoryNote {
+  id: string;
+  key: string;
+  title: string;
+  content: string;
+  category: 'preference' | 'project' | 'machine' | 'decision' | 'fact' | 'workflow';
+  workspace: string | null;
+  tags: string[];
+  sourceConversationId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExtraImportSource {
+  id: string;
+  kind: 'codex-dir' | 'claude-dir' | 'chatgpt-export' | 'markdown-dir';
+  path: string;
+  label?: string;
+}
+
+export interface T3MemoryConfig {
+  extraSources: ExtraImportSource[];
+  includeSubagents: boolean;
+  autoSyncMinIntervalMs: number;
+}
+
+export interface SyncReport {
+  startedAt: number;
+  durationMs: number;
+  sources: Record<
+    string,
+    {
+      discovered: number;
+      imported: number;
+      skipped: number;
+      errors: string[];
+    }
+  >;
+  totals: {
+    conversations: number;
+    withBody: number;
+    messages: number;
+    memories: number;
+  };
+}

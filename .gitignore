@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+bench/report.html
+bench/local-*.mjs
+.DS_Store

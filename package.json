@@ -1,0 +1,45 @@
+{
+  "name": "t3memory",
+  "version": "0.2.0",
+  "description": "Unified cross-agent conversation history & memory MCP server for T3 Code, Codex, Claude Code, Antigravity, and OpenCode.",
+  "license": "MIT",
+  "author": "greene80501",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/greene80501/t3Memory.git"
+  },
+  "homepage": "https://github.com/greene80501/t3Memory#readme",
+  "bugs": {
+    "url": "https://github.com/greene80501/t3Memory/issues"
+  },
+  "type": "module",
+  "bin": {
+    "t3memory": "./dist/bin.mjs"
+  },
+  "exports": {
+    ".": "./dist/lib.mjs"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "bench": "node bench/benchmark.mjs",
+    "sync": "node dist/bin.mjs sync",
+    "dream": "node dist/bin.mjs dream",
+    "status": "node dist/bin.mjs status",
+    "mcp": "node dist/bin.mjs mcp"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3"
+  }
+}
