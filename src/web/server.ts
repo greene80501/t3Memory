@@ -99,11 +99,14 @@ const INDEX_HTML = `<!doctype html>
 <header>
   <svg width="24" height="24" viewBox="0 0 128 128" fill="none" aria-hidden="true">
     <rect width="128" height="128" rx="28" fill="#09090B" stroke="#27272A" stroke-width="4"/>
-    <rect x="22" y="24" width="84" height="80" rx="14" stroke="#FAFAFA" stroke-width="7"/>
-    <line x1="25" y1="46" x2="103" y2="46" stroke="#FAFAFA" stroke-width="5.5"/>
-    <circle cx="36" cy="35" r="4.5" fill="#34D399"/>
-    <rect x="46" y="31.5" width="26" height="7" rx="3.5" fill="#FAFAFA"/>
-    <circle cx="64" cy="75" r="7" fill="#34D399"/>
+    <rect x="22" y="26" width="84" height="76" rx="14" stroke="#FAFAFA" stroke-width="7"/>
+    <line x1="25" y1="48" x2="103" y2="48" stroke="#FAFAFA" stroke-width="5.5"/>
+    <circle cx="36" cy="37" r="4.5" fill="#34D399"/>
+    <rect x="47" y="33.5" width="24" height="7" rx="3.5" fill="#FAFAFA"/>
+    <circle cx="38" cy="64" r="4.5" fill="#34D399"/>
+    <rect x="49" y="60.5" width="42" height="7" rx="3.5" fill="#FAFAFA"/>
+    <circle cx="38" cy="83" r="4.5" fill="#71717A"/>
+    <rect x="49" y="79.5" width="32" height="7" rx="3.5" fill="#A1A1AA"/>
   </svg>
   <h1>t3Memory</h1>
   <span class="pill" id="statsPill">Loading…</span>
