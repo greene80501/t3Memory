@@ -26,6 +26,7 @@ export * from './shared/text.js';
 export * from './sync/fingerprint.js';
 export * from './search/rerank.js';
 export { buildWorkspaceBriefing } from './sync/brief.js';
+export { exportConversations, renderConversationMarkdown } from './sync/export.js';
 export { maybeRunMemoryMaintenance, runMemoryMaintenance } from './sync/maintenance.js';
 export * from './sync/remote.js';
 export { syncGeminiCliDir } from './adapters/gemini-cli.js';

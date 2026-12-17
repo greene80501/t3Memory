@@ -25,6 +25,7 @@ import {
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
 import type { AgentSource, ExtraImportSource, MemoryNote, RemoteHost } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
+import { exportConversations } from '../sync/export.js';
 import { ALL_REMOTE_AGENTS, pullRemoteHost, type RemoteAgent } from '../sync/remote.js';
 import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
@@ -142,6 +143,8 @@ COMMANDS
   doctor [--json]                      Verify Node, SQLite/FTS5, embeddings, detected agents, rules, and config health
   uninstall [--purge]                  Remove installed rules & hooks (--purge also deletes ~/.t3memory)
   ui [--port 3737] [--host 127.0.0.1]  Launch a local web UI to browse/search history and manage memories
+  export [<id>] [--format md|json] [--out <path>] [--source <src>] [--workspace <p>] [--when ...] [--include-memories]
+                                       Export conversation(s) as secret-redacted Markdown or JSON
   help                                 Show this help`);
 }
 
@@ -666,6 +669,30 @@ export async function runCli(argv: string[]): Promise<void> {
         process.once('SIGINT', stop);
         process.once('SIGTERM', stop);
       });
+      return;
+    }
+
+    if (cmd === 'export') {
+      const fmt = flags.format === 'json' ? 'json' : 'md';
+      const res = exportConversations(db, {
+        id: positionals[0],
+        format: fmt,
+        out: typeof flags.out === 'string' ? flags.out : undefined,
+        source: typeof flags.source === 'string' ? (flags.source as AgentSource) : undefined,
+        workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+        when: typeof flags.when === 'string' ? flags.when : undefined,
+        limit: typeof flags.limit === 'string' ? Number(flags.limit) : undefined,
+        includeMemories: Boolean(flags['include-memories']),
+      });
+      if (res.content !== undefined) {
+        console.log(res.content);
+      } else {
+        console.log(
+          `Exported ${res.count} conversation(s)${res.memoriesCount ? ` + ${res.memoriesCount} memories` : ''} (${res.format}) -> ${res.filesWritten.length} file(s).`,
+        );
+        for (const f of res.filesWritten.slice(0, 10)) console.log(`  - ${f}`);
+        if (res.filesWritten.length > 10) console.log(`  …(${res.filesWritten.length - 10} more)`);
+      }
       return;
     }
 
