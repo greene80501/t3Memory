@@ -225,6 +225,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       file: z.string().optional().describe('Only chats that touched this file.'),
       branch: z.string().optional(),
       limit: z.number().int().min(1).max(30).optional(),
+      rerank: z.boolean().optional().describe('Re-rank top hits with a local cross-encoder (slower, sharper).'),
       detail: z.enum(['compact', 'full']).optional(),
       includeCatalogOnly: z.boolean().optional(),
     },
@@ -235,6 +236,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       const sinceMs = args.since ? parseTimestampMs(args.since) : range.sinceMs;
       const hits = await engine.searchHybrid({
         query,
+        rerank: args.rerank,
         file: args.file,
         branch: args.branch,
         source: args.source as AgentSource | undefined,

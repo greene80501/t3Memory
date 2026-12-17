@@ -1,6 +1,6 @@
 // Private retrieval benchmark against YOUR real indexed history (never committed data).
 //
-//   node bench/real-history.mjs [--queries <file>] [--fail-under 0.8] [--no-record]
+//   node bench/real-history.mjs [--queries <file>] [--fail-under 0.8] [--no-record] [--rerank]
 //
 // Queries live outside the repo, by default in <T3MEMORY_HOME>/bench/queries.json:
 //   [{ "cat": "paraphrase", "query": "control my agent from my phone", "expected": "t3code:<uuid>", "alsoAccept": [] }]
@@ -16,6 +16,7 @@ function parseArgs(argv) {
     if (argv[i] === '--queries') out.queries = argv[++i];
     else if (argv[i] === '--fail-under') out.failUnder = Number(argv[++i]);
     else if (argv[i] === '--no-record') out.record = false;
+    else if (argv[i] === '--rerank') out.rerank = true;
   }
   return out;
 }
@@ -27,9 +28,12 @@ async function evaluate(engine, suite, useVectors) {
   const byCat = {};
   for (const tc of suite) {
     const t0 = performance.now();
-    const hits = useVectors
-      ? await engine.searchHybrid({ query: tc.query, useVectors: true, limit: 10 })
-      : engine.db.searchConversations({ query: tc.query, limit: 10 });
+    const hits =
+      useVectors === 'rerank'
+        ? await engine.searchHybrid({ query: tc.query, useVectors: true, rerank: true, limit: 10 })
+        : useVectors
+          ? await engine.searchHybrid({ query: tc.query, useVectors: true, rerank: false, limit: 10 })
+          : engine.db.searchConversations({ query: tc.query, limit: 10 });
     lat.push(performance.now() - t0);
     const ok = new Set([tc.expected, ...(tc.alsoAccept ?? [])]);
     const rank = hits.findIndex((h) => ok.has(h.conversation.id)) + 1;
@@ -72,9 +76,10 @@ async function main() {
 
   const lexical = await evaluate(engine, suite, false);
   const hybrid = db.getEmbeddingCount() > 0 ? await evaluate(engine, suite, true) : null;
+  const reranked = args.rerank && hybrid ? await evaluate(engine, suite, 'rerank') : null;
   db.close();
 
-  const run = { at: new Date().toISOString(), queries: suite.length, lexical, hybrid };
+  const run = { at: new Date().toISOString(), queries: suite.length, lexical, hybrid, ...(reranked ? { reranked } : {}) };
   const histPath = path.join(benchDir, 'history.jsonl');
   let prev = null;
   if (fs.existsSync(histPath)) {
@@ -90,7 +95,7 @@ async function main() {
   const best = hybrid ?? lexical;
   const prevBest = prev ? (prev.hybrid ?? prev.lexical) : null;
   console.log(`Real-history benchmark: ${suite.length} queries${prev ? ` (vs ${prev.at})` : ''}`);
-  for (const [label, r, p] of [['lexical', lexical, prev?.lexical], ['hybrid', hybrid, prev?.hybrid]]) {
+  for (const [label, r, p] of [['lexical', lexical, prev?.lexical], ['hybrid', hybrid, prev?.hybrid], ['reranked', reranked, prev?.reranked]]) {
     if (!r) continue;
     console.log(
       `  ${label.padEnd(8)} R@1 ${fmt(r.recallAt1, p?.recallAt1)} | R@3 ${fmt(r.recallAt3, p?.recallAt3)} | R@5 ${r.recallAt5} | MRR ${fmt(r.mrr, p?.mrr)} | p50 ${r.p50Ms}ms p95 ${r.p95Ms}ms`,

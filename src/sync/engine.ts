@@ -12,6 +12,7 @@ import {
   syncConversationEmbeddings,
   type EmbedSyncReport,
 } from '../search/embeddings.js';
+import { rerankHits } from '../search/rerank.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
 import { computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit, SyncReport } from '../shared/types.js';
@@ -184,7 +185,20 @@ export class T3MemoryEngine {
    * Hybrid search: automatically adds local ONNX vector cosine similarity into RRF
    * whenever embeddings are populated in the database.
    */
-  public async searchHybrid(opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean }): Promise<SearchHit[]> {
+  public async searchHybrid(
+    opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean; rerank?: boolean },
+  ): Promise<SearchHit[]> {
+    const rerank = opts.rerank ?? loadConfig().rerank;
+    if (rerank && opts.query.trim()) {
+      const limit = opts.limit ?? 6;
+      // Re-rank a wider candidate pool, then cut back to the requested size.
+      const pool = await this.searchHybridRaw({ ...opts, limit: Math.max(limit, 10) });
+      return (await rerankHits(opts.query, pool)).slice(0, limit);
+    }
+    return this.searchHybridRaw(opts);
+  }
+
+  private async searchHybridRaw(opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean }): Promise<SearchHit[]> {
     let queryVector: Float32Array | null = null;
     if (
       opts.useVectors !== false &&

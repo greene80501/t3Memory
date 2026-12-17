@@ -114,6 +114,8 @@ export interface T3MemoryConfig {
   autoEmbed: boolean;
   /** Minimum ms between stat-only dirty checks before tool calls (default 750). */
   freshCheckMinIntervalMs: number;
+  /** Re-rank top search results with a local cross-encoder (default false). */
+  rerank: boolean;
 }
 
 export interface SyncReport {
