@@ -283,10 +283,7 @@ export function wordOverlapRatio(a: string, b: string): number {
 }
 
 /**
- * Compute a compact, stable short handle for a conversation (e.g. `c:a1b2c3d4`, `cc:e5f6a7b8`, `t3:12345678`).
- */
-/**
- * Compact handle like `c:01a268a4`. Codex ids are time-ordered UUIDv7s, so two threads created in
+ * Compact handle like `c:a1b2c3d4`. Codex ids are time-ordered UUIDv7s, so two threads created in
  * the same moment share the first 8 chars: `disambiguate` appends the id's last 4 chars as a tiebreak.
  */
 export function makeShortId(source: string, externalId: string, disambiguate = false): string {
