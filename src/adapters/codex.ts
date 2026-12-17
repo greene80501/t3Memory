@@ -72,12 +72,14 @@ export function syncCodexDir(
   const sig = statSignature([threadHistoryDb, stateDb, codexCatalogDb, sessionIndexPath]);
   const prevWm = db.getWatermark(watermarkKey);
 
-  // Fast-path check before recursively walking sessions/: check if any SQLite DB or sessions dir tree changed
+  // Fast-path check before recursively walking sessions/: compare the exact same signature that gets saved.
   const dirMtime = fastDirMaxMtime(sessionsDir);
+  const newestLeafMtime = fastNewestLeafFileMaxMtime(sessionsDir);
+  const fastMtime = Math.max(sig.mtimeMs, dirMtime, newestLeafMtime);
   if (
     !opts?.force &&
     prevWm &&
-    prevWm.mtimeMs === Math.max(sig.mtimeMs, dirMtime) &&
+    prevWm.mtimeMs === fastMtime &&
     prevWm.sizeBytes === sig.sizeBytes
   ) {
     return result;
@@ -85,7 +87,7 @@ export function syncCodexDir(
 
   const rolloutFiles = walkFiles(sessionsDir, (f) => f.endsWith('.jsonl') || f.endsWith('.jsonl.zst'));
   const rolloutByThreadId = new Map<string, string>();
-  let latestRolloutMtime = dirMtime;
+  let latestRolloutMtime = fastMtime;
   for (const f of rolloutFiles) {
     const tid = extractUuidFromFilename(f);
     if (tid) rolloutByThreadId.set(tid, f);
@@ -96,7 +98,7 @@ export function syncCodexDir(
       // ignore
     }
   }
-  const combinedMtime = Math.max(sig.mtimeMs, latestRolloutMtime);
+  const combinedMtime = Math.max(fastMtime, latestRolloutMtime);
   const combinedSize = sig.sizeBytes;
 
   // 1. Gather metadata from state_5.sqlite, session_index.jsonl, and sqlite/codex.db
@@ -651,6 +653,40 @@ function readCodexRolloutHeaderMeta(filePath: string): { cwd: string | null; mod
     // ignore
   }
   return { cwd, model };
+}
+
+function fastNewestLeafFileMaxMtime(sessionsDir: string): number {
+  let cur = sessionsDir;
+  for (let depth = 0; depth < 3; depth++) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    const dirs = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort();
+    if (dirs.length === 0) break;
+    cur = path.join(cur, dirs[dirs.length - 1]);
+  }
+  let maxMtime = 0;
+  try {
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      if (!e.name.endsWith('.jsonl') && !e.name.endsWith('.jsonl.zst')) continue;
+      try {
+        const m = Math.round(fs.statSync(path.join(cur, e.name)).mtimeMs);
+        if (m > maxMtime) maxMtime = m;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return maxMtime;
 }
 
 export function walkFiles(dir: string, predicate: (filePath: string) => boolean): string[] {

@@ -1,17 +1,46 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { discoverAntigravityRoots } from '../adapters/antigravity.js';
+import { appDataDir } from '../adapters/common.js';
 import { getDefaultAgentPaths } from '../shared/config.js';
 import type { AgentSource } from '../shared/types.js';
 
 /**
  * Cheap per-source change fingerprints (stat calls only, no file reads) used to decide which
  * sources must be re-synced *before* answering a tool call, so a chat finished seconds ago is
- * visible on the very first search/list.
+ * visible on the very first search/list across all 12 supported coding agents.
  */
-export type FingerprintSource = Extract<AgentSource, 'codex' | 'claude-code' | 'antigravity' | 't3code' | 'opencode'>;
+export type FingerprintSource = Extract<
+  AgentSource,
+  | 'codex'
+  | 'claude-code'
+  | 'antigravity'
+  | 't3code'
+  | 'opencode'
+  | 'gemini-cli'
+  | 'cursor'
+  | 'windsurf'
+  | 'cline'
+  | 'roo-code'
+  | 'aider'
+  | 'continue'
+>;
 
-export const FINGERPRINT_SOURCES: FingerprintSource[] = ['t3code', 'codex', 'claude-code', 'antigravity', 'opencode'];
+export const FINGERPRINT_SOURCES: FingerprintSource[] = [
+  't3code',
+  'codex',
+  'claude-code',
+  'antigravity',
+  'opencode',
+  'gemini-cli',
+  'cursor',
+  'windsurf',
+  'cline',
+  'roo-code',
+  'aider',
+  'continue',
+];
 
 class Acc {
   private parts: string[] = [];
@@ -78,7 +107,6 @@ function codexFingerprint(codexDir: string): string {
     acc.sqlite(path.join(codexDir, f));
   }
   acc.file(path.join(codexDir, 'session_index.jsonl'));
-  // New rollouts change their day directory; active ones grow inside the newest day.
   const sessions = path.join(codexDir, 'sessions');
   const leaf = newestLeaf(sessions, 3);
   if (leaf) {
@@ -113,6 +141,80 @@ function antigravityFingerprint(t3Dir: string, geminiDir: string): string {
   return acc.value();
 }
 
+function geminiCliFingerprint(geminiDir: string): string {
+  const acc = new Acc();
+  const tmpDir = path.join(geminiDir, 'tmp');
+  acc.dir(tmpDir);
+  for (const proj of listDirs(tmpDir).sort()) {
+    const chats = path.join(proj, 'chats');
+    acc.dir(chats);
+    for (const f of listFiles(chats, (n) => n.endsWith('.json')).sort()) acc.file(f);
+    acc.file(path.join(proj, 'logs.json'));
+  }
+  return acc.value();
+}
+
+function cursorFingerprint(): string {
+  const acc = new Acc();
+  const userDir = path.join(appDataDir(), 'Cursor', 'User');
+  if (!fs.existsSync(userDir)) return '-';
+  acc.sqlite(path.join(userDir, 'globalStorage', 'state.vscdb'));
+  const wsRoot = path.join(userDir, 'workspaceStorage');
+  acc.dir(wsRoot);
+  for (const ws of listDirs(wsRoot).sort()) {
+    acc.sqlite(path.join(ws, 'state.vscdb'));
+  }
+  return acc.value();
+}
+
+function windsurfFingerprint(): string {
+  const acc = new Acc();
+  const cascadeDir = path.join(os.homedir(), '.codeium', 'windsurf', 'cascade');
+  if (fs.existsSync(cascadeDir)) {
+    acc.dir(cascadeDir);
+    for (const f of listFiles(cascadeDir, (n) => n.endsWith('.json')).sort()) acc.file(f);
+  }
+  const wsRoot = path.join(appDataDir(), 'Windsurf', 'User', 'workspaceStorage');
+  if (fs.existsSync(wsRoot)) {
+    acc.dir(wsRoot);
+    for (const ws of listDirs(wsRoot).sort()) acc.sqlite(path.join(ws, 'state.vscdb'));
+  }
+  return acc.value() || '-';
+}
+
+function clineFamilyFingerprint(extId: string): string {
+  const acc = new Acc();
+  const base = appDataDir();
+  for (const editor of ['Code', 'Cursor', 'Windsurf', 'Code - Insiders', 'VSCodium']) {
+    const tasksDir = path.join(base, editor, 'User', 'globalStorage', extId, 'tasks');
+    if (!fs.existsSync(tasksDir)) continue;
+    acc.dir(tasksDir);
+    for (const task of listDirs(tasksDir).sort().slice(-20)) {
+      acc.file(path.join(task, 'api_conversation_history.json'));
+    }
+  }
+  return acc.value() || '-';
+}
+
+function aiderFingerprint(): string {
+  const acc = new Acc();
+  acc.file(path.join(os.homedir(), '.aider.chat.history.md'));
+  const envPaths = process.env.AIDER_HISTORY_PATHS?.trim();
+  if (envPaths) {
+    for (const p of envPaths.split(path.delimiter).filter(Boolean)) acc.file(p);
+  }
+  return acc.value();
+}
+
+function continueFingerprint(): string {
+  const acc = new Acc();
+  const sessionsDir = path.join(os.homedir(), '.continue', 'sessions');
+  if (!fs.existsSync(sessionsDir)) return '-';
+  acc.dir(sessionsDir);
+  for (const f of listFiles(sessionsDir, (n) => n.endsWith('.json')).sort()) acc.file(f);
+  return acc.value();
+}
+
 export function computeSourceFingerprint(source: FingerprintSource): string {
   const p = getDefaultAgentPaths();
   switch (source) {
@@ -132,6 +234,20 @@ export function computeSourceFingerprint(source: FingerprintSource): string {
       acc.sqlite(p.opencodeDb);
       return acc.value();
     }
+    case 'gemini-cli':
+      return geminiCliFingerprint(p.geminiDir);
+    case 'cursor':
+      return cursorFingerprint();
+    case 'windsurf':
+      return windsurfFingerprint();
+    case 'cline':
+      return clineFamilyFingerprint('saoudrizwan.claude-dev');
+    case 'roo-code':
+      return clineFamilyFingerprint('rooveterinaryinc.roo-cline');
+    case 'aider':
+      return aiderFingerprint();
+    case 'continue':
+      return continueFingerprint();
   }
 }
 

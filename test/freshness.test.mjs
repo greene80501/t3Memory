@@ -41,6 +41,24 @@ test('a chat finished seconds ago is visible on the very next MCP call (no stale
       JSON.stringify({ type: 'user', sessionId: 'sess-old', timestamp: new Date().toISOString(), message: { role: 'user', content: 'Also enable HTTP/3 quic listener' } }) + '\n',
     );
     assert.match(await mcp.call('search', { query: 'quic listener' }), /nginx/i);
+
+    // Additional adapter (Continue) written while server is running is also visible on first call.
+    const contSessions = path.join(tmp, '.continue', 'sessions');
+    fs.mkdirSync(contSessions, { recursive: true });
+    fs.writeFileSync(
+      path.join(contSessions, 'c-live-1.json'),
+      JSON.stringify({
+        sessionId: 'c-live-1',
+        title: 'Fresh Continue GraphQL Cache',
+        workspaceDirectory: 'C:/Repos/fresh',
+        dateCreated: String(Date.now()),
+        history: [
+          { message: { role: 'user', content: 'Configure Apollo normalized cache policies' } },
+          { message: { role: 'assistant', content: 'Added keyFields merge policy for GraphQL cache.' } },
+        ],
+      }),
+    );
+    assert.match(await mcp.call('search', { query: 'Apollo normalized cache policies' }), /Continue GraphQL Cache/i);
   } finally {
     await mcp.close();
     cleanupTempDir(tmp);
