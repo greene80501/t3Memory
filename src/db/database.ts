@@ -600,6 +600,15 @@ export class T3MemoryDatabase {
       .run(key, value);
   }
 
+  /** True when any host already has the full transcript for this external thread id. */
+  public hasBodyForExternalId(source: string, externalId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM conversations WHERE source = ? AND external_id = ? AND has_body = 1 AND id NOT LIKE '%:catalog:%' LIMIT 1")
+        .get(source, externalId),
+    );
+  }
+
   public getConversationMtime(id: string): { sourceMtimeMs: number; messageCount: number; hasBody: boolean } | null {
     const row = this.db
       .prepare('SELECT source_mtime_ms, message_count, has_body FROM conversations WHERE id = ?')

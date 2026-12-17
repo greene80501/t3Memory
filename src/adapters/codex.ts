@@ -419,7 +419,11 @@ export function syncCodexDir(
     // Don't overwrite if user actually imported the full body via ChatGPT export or remote sync!
     const fullBodyId = `${source}:${meta.id}`;
     const existingFull = db.getConversationMtime(fullBodyId);
-    if (existingFull?.hasBody) continue;
+    if (existingFull?.hasBody || db.hasBodyForExternalId(source, meta.id)) {
+      // Full transcript imported (locally, from a remote host, or a ChatGPT export): drop the placeholder.
+      if (db.getConversationMtime(id)) db.deleteConversation(id);
+      continue;
+    }
 
     const existingCat = db.getConversationMtime(id);
     if (!opts?.force && existingCat && existingCat.sourceMtimeMs >= (meta.updatedAt ?? 0)) {
