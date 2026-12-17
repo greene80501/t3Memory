@@ -9,6 +9,7 @@ import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs, truncate } fro
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit } from '../shared/types.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
+import { registerT3MemoryResources } from './resources.js';
 
 const SOURCE_ENUM = z.enum([
   'codex',
@@ -546,6 +547,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
     },
   );
 
+  registerT3MemoryResources(server, engine);
   return server;
 }
 

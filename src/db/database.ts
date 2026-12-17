@@ -1949,6 +1949,18 @@ export class T3MemoryDatabase {
     }
   }
 
+  /** Workspaces with readable conversations, most recently active first. */
+  public listWorkspaces(limit = 20): Array<{ workspace: string; count: number; latestAt: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT workspace, COUNT(*) AS n, MAX(updated_at) AS latest FROM conversations
+         WHERE workspace IS NOT NULL AND workspace != '' AND has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL
+         GROUP BY workspace ORDER BY latest DESC LIMIT ?`,
+      )
+      .all(limit) as Array<{ workspace: string; n: number; latest: number }>;
+    return rows.map((r) => ({ workspace: String(r.workspace), count: Number(r.n), latestAt: Number(r.latest) }));
+  }
+
   public getStats(): {
     conversations: number;
     withBody: number;
