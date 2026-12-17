@@ -97,6 +97,19 @@ export interface MemoryNote {
   sourceConversationId: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Key of the memory that replaced this one (retired memories are hidden from normal reads). */
+  supersededBy?: string | null;
+  supersededAt?: number | null;
+}
+
+export interface MemoryVersion {
+  key: string;
+  title: string;
+  content: string;
+  category: string;
+  validFrom: number;
+  validUntil: number;
+  reason: 'updated' | 'superseded';
 }
 
 export interface ExtraImportSource {

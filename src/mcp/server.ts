@@ -34,7 +34,7 @@ const DEFAULT_INLINE_CHAR_BUDGET = 3800;
 const MCP_INSTRUCTIONS = [
   't3Memory: unified cross-agent chat history (Codex, Claude Code, Antigravity, T3 Code, OpenCode) + persistent memory.',
   'Use proactively when the user mentions past chats, projects, setups, preferences, or prior work.',
-  'Calls: search({query, when?, file?, boostWorkspace?}) | list({source?, when?, file?, branch?, limit?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"dream"|"embed"|"sync"|"status"}).',
+  'Calls: search({query, when?, file?, boostWorkspace?}) | list({source?, when?, file?, branch?, limit?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"history"|"dream"|"embed"|"sync"|"status", supersedes?}).',
   '"Which chat changed auth.ts?" -> list({file:"auth.ts"}). Short IDs (e.g. c:a1b2c3d4, cc:e5f6a7b8, t3:12345678) work directly in read({id}). For long chats, pass around:<ordinal>, focus:"<terms>", or mode:"outline".',
 ].join('\n');
 
@@ -420,7 +420,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
     'memory',
     'Manage durable memories, embeddings, consolidation, and sync.',
     {
-      action: z.enum(['get', 'save', 'delete', 'dream', 'embed', 'sync', 'status']),
+      action: z.enum(['get', 'save', 'delete', 'history', 'dream', 'embed', 'sync', 'status']),
       query: z.string().optional(),
       category: CATEGORY_ENUM.optional(),
       workspace: z.string().optional(),
@@ -429,6 +429,10 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       content: z.string().optional(),
       tags: z.array(z.string()).optional(),
       sourceConversationId: z.string().optional(),
+      supersedes: z
+        .union([z.string(), z.array(z.string())])
+        .optional()
+        .describe('Key(s) of older memories this one replaces; they are retired, not deleted.'),
       llm: z.boolean().optional(),
       force: z.boolean().optional(),
     },
@@ -503,8 +507,33 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
           workspace: args.workspace ?? null,
           tags: args.tags ?? [],
           sourceConversationId: args.sourceConversationId ?? null,
+          supersedes: typeof args.supersedes === 'string' ? [args.supersedes] : (args.supersedes ?? []),
         });
-        return { content: [{ type: 'text', text: `Saved "${saved.title}" (${saved.key}) -> ${getMemoryMarkdownPath()}` }] };
+        const lines = [`Saved "${saved.title}" (${saved.key}) -> ${getMemoryMarkdownPath()}`];
+        if (saved.superseded.length) lines.push(`Retired (superseded): ${saved.superseded.join(', ')}`);
+        if (saved.possibleConflicts.length) {
+          lines.push(
+            `Possibly conflicting memories still active: ${saved.possibleConflicts
+              .map((m) => `${m.key} ("${truncate(m.title, 50)}")`)
+              .join('; ')}. If this replaces them, save again with supersedes:[...].`,
+          );
+        }
+        return { content: [{ type: 'text', text: lines.join('\n') }] };
+      }
+
+      if (args.action === 'history') {
+        if (!args.key) return { content: [{ type: 'text', text: 'action="history" requires key.' }] };
+        const h = engine.db.getMemoryHistory(args.key);
+        if (!h.current && h.versions.length === 0) return { content: [{ type: 'text', text: `No memory "${args.key}".` }] };
+        const lines: string[] = [];
+        if (h.current) {
+          const state = h.current.supersededBy ? `retired, superseded by ${h.current.supersededBy}` : 'active';
+          lines.push(`Current (${state}, since ${formatIsoDate(h.current.updatedAt)}): ${h.current.title} — ${truncate(h.current.content, 300)}`);
+        }
+        for (const v of h.versions.slice(0, 10)) {
+          lines.push(`- ${formatIsoDate(v.validFrom)} → ${formatIsoDate(v.validUntil)} [${v.reason}]: ${v.title} — ${truncate(v.content, 200)}`);
+        }
+        return { content: [{ type: 'text', text: redactSecrets(lines.join('\n')) }] };
       }
 
       if (args.action === 'delete') {

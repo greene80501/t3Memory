@@ -20,6 +20,7 @@ import type {
   ConversationRow,
   ImportedConversation,
   MemoryNote,
+  MemoryVersion,
   MessageRow,
   SearchHit,
 } from '../shared/types.js';
@@ -249,6 +250,18 @@ export class T3MemoryDatabase {
       CREATE INDEX IF NOT EXISTS idx_memories_updated
         ON memories(updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS memory_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mem_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        category TEXT NOT NULL,
+        valid_from INTEGER NOT NULL,
+        valid_until INTEGER NOT NULL,
+        reason TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_history_key ON memory_history(mem_key, valid_until DESC);
+
       CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
         memory_id UNINDEXED,
         mem_key,
@@ -308,6 +321,11 @@ export class T3MemoryDatabase {
     }
     this.backfillConversationFiles();
     this.fixShortIdCollisions();
+    const memCols = new Set(
+      (this.db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!memCols.has('superseded_by')) this.db.exec('ALTER TABLE memories ADD COLUMN superseded_by TEXT');
+    if (!memCols.has('superseded_at')) this.db.exec('ALTER TABLE memories ADD COLUMN superseded_at INTEGER');
   }
 
   /** Short id that no *other* conversation already uses (falls back to the disambiguated form). */
@@ -1641,6 +1659,14 @@ export class T3MemoryDatabase {
 
   // --- Persistent Curated Memory Layer ---
 
+  /**
+   * Save (or update) a durable memory.
+   * - Updating an existing key keeps the previous text in memory_history (reason "updated").
+   * - `supersedes` retires older memories: they get superseded_by/superseded_at, leave the search
+   *   index and MEMORY.md, and their last text is kept in memory_history (reason "superseded").
+   * - The result lists likely conflicts (same category/workspace, overlapping title) that were NOT
+   *   retired, so the caller can decide to pass `supersedes` explicitly.
+   */
   public saveMemory(input: {
     key: string;
     title: string;
@@ -1649,27 +1675,46 @@ export class T3MemoryDatabase {
     workspace?: string | null;
     tags?: string[];
     sourceConversationId?: string | null;
-  }): MemoryNote {
+    supersedes?: string[];
+  }): MemoryNote & { superseded: string[]; possibleConflicts: MemoryNote[] } {
     const now = Date.now();
-    const key = input.key.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-');
-    const existing = this.db
-      .prepare('SELECT id, created_at FROM memories WHERE mem_key = ?')
-      .get(key) as { id: string; created_at: number } | undefined;
+    const key = normalizeMemoryKey(input.key);
+    const existing = this.db.prepare('SELECT * FROM memories WHERE mem_key = ?').get(key) as
+      | Record<string, unknown>
+      | undefined;
 
-    const id = existing ? existing.id : `mem:${key}`;
+    const id = existing ? String(existing.id) : `mem:${key}`;
     const createdAt = existing ? Number(existing.created_at) : now;
     const ws = normalizeWorkspacePath(input.workspace);
     const tags = input.tags ?? [];
     const category = input.category ?? 'fact';
     const title = redactSecrets(input.title.trim());
     const content = redactSecrets(input.content.trim());
+    const supersedeKeys = (input.supersedes ?? []).map(normalizeMemoryKey).filter((k) => k && k !== key);
+    const superseded: string[] = [];
+
+    const archive = this.db.prepare(
+      `INSERT INTO memory_history (mem_key, title, content, category, valid_from, valid_until, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (existing && (String(existing.content) !== content || String(existing.title) !== title)) {
+        archive.run(
+          key,
+          String(existing.title),
+          String(existing.content),
+          String(existing.category),
+          Number(existing.updated_at),
+          now,
+          'updated',
+        );
+      }
       this.db
         .prepare(
-          `INSERT INTO memories (id, mem_key, title, content, category, workspace, tags_json, source_conversation_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO memories (id, mem_key, title, content, category, workspace, tags_json, source_conversation_id, created_at, updated_at, superseded_by, superseded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
            ON CONFLICT(mem_key) DO UPDATE SET
              title = excluded.title,
              content = excluded.content,
@@ -1677,28 +1722,27 @@ export class T3MemoryDatabase {
              workspace = excluded.workspace,
              tags_json = excluded.tags_json,
              source_conversation_id = COALESCE(excluded.source_conversation_id, memories.source_conversation_id),
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at,
+             superseded_by = NULL,
+             superseded_at = NULL`,
         )
-        .run(
-          id,
-          key,
-          title,
-          content,
-          category,
-          ws,
-          JSON.stringify(tags),
-          input.sourceConversationId ?? null,
-          createdAt,
-          now,
-        );
+        .run(id, key, title, content, category, ws, JSON.stringify(tags), input.sourceConversationId ?? null, createdAt, now);
 
       this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id);
       this.db
-        .prepare(
-          'INSERT INTO memories_fts (memory_id, mem_key, title, content, workspace, tags) VALUES (?, ?, ?, ?, ?, ?)',
-        )
+        .prepare('INSERT INTO memories_fts (memory_id, mem_key, title, content, workspace, tags) VALUES (?, ?, ?, ?, ?, ?)')
         .run(id, key, title, content, ws ?? '', tags.join(' '));
 
+      for (const oldKey of supersedeKeys) {
+        const old = this.db
+          .prepare('SELECT * FROM memories WHERE mem_key = ? AND superseded_by IS NULL')
+          .get(oldKey) as Record<string, unknown> | undefined;
+        if (!old) continue;
+        archive.run(oldKey, String(old.title), String(old.content), String(old.category), Number(old.updated_at), now, 'superseded');
+        this.db.prepare('UPDATE memories SET superseded_by = ?, superseded_at = ? WHERE id = ?').run(key, now, String(old.id));
+        this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(String(old.id));
+        superseded.push(oldKey);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1716,10 +1760,59 @@ export class T3MemoryDatabase {
       sourceConversationId: input.sourceConversationId ?? null,
       createdAt,
       updatedAt: now,
+      supersededBy: null,
+      supersededAt: null,
     };
 
     this.exportMemoryMarkdown();
-    return note;
+    return { ...note, superseded, possibleConflicts: this.findMemoryConflicts(note) };
+  }
+
+  /** Active memories in the same category/workspace whose title overlaps strongly with `note`. */
+  public findMemoryConflicts(note: Pick<MemoryNote, 'key' | 'title' | 'category' | 'workspace'>): MemoryNote[] {
+    const words = (t: string) =>
+      new Set(
+        t
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 3),
+      );
+    const mine = words(note.title);
+    if (mine.size === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories WHERE superseded_by IS NULL AND mem_key != ? AND category = ?
+         AND COALESCE(workspace, '') = COALESCE(?, '')`,
+      )
+      .all(note.key, note.category, note.workspace ?? null) as Record<string, unknown>[];
+    return rows.map(mapMemoryRow).filter((m) => {
+      const theirs = words(m.title);
+      let inter = 0;
+      for (const w of theirs) if (mine.has(w)) inter++;
+      const union = new Set([...mine, ...theirs]).size;
+      return union > 0 && inter / union >= 0.5;
+    });
+  }
+
+  /** Current version (if any) plus archived versions of a memory key, newest first. */
+  public getMemoryHistory(key: string): { current: MemoryNote | null; versions: MemoryVersion[] } {
+    const k = normalizeMemoryKey(key);
+    const cur = this.db.prepare('SELECT * FROM memories WHERE mem_key = ?').get(k) as Record<string, unknown> | undefined;
+    const rows = this.db
+      .prepare('SELECT * FROM memory_history WHERE mem_key = ? ORDER BY valid_until DESC, id DESC')
+      .all(k) as Record<string, unknown>[];
+    return {
+      current: cur ? mapMemoryRow(cur) : null,
+      versions: rows.map((r) => ({
+        key: String(r.mem_key),
+        title: String(r.title),
+        content: String(r.content),
+        category: String(r.category),
+        validFrom: Number(r.valid_from),
+        validUntil: Number(r.valid_until),
+        reason: String(r.reason) as MemoryVersion['reason'],
+      })),
+    };
   }
 
   public deleteMemory(keyOrId: string): boolean {
@@ -1762,7 +1855,14 @@ export class T3MemoryDatabase {
     return rows.length;
   }
 
-  public listMemories(opts?: { query?: string; category?: string; workspace?: string; limit?: number }): MemoryNote[] {
+  public listMemories(opts?: {
+    query?: string;
+    category?: string;
+    workspace?: string;
+    limit?: number;
+    /** Include retired (superseded) memories. */
+    includeSuperseded?: boolean;
+  }): MemoryNote[] {
     const limit = Math.max(1, Math.min(opts?.limit ?? 30, 100));
     const q = opts?.query?.trim();
 
@@ -1775,11 +1875,11 @@ export class T3MemoryDatabase {
               `SELECT m.*
                FROM memories_fts f
                JOIN memories m ON m.id = f.memory_id
-               WHERE memories_fts MATCH ?
+               WHERE memories_fts MATCH ? AND (m.superseded_by IS NULL OR ? = 1)
                ORDER BY bm25(memories_fts, 4.0, 6.0, 2.0, 3.0, 4.0) ASC, m.updated_at DESC
                LIMIT ?`,
             )
-            .all(ftsQ, limit) as Record<string, unknown>[];
+            .all(ftsQ, opts?.includeSuperseded ? 1 : 0, limit) as Record<string, unknown>[];
           if (rows.length > 0) return rows.map(mapMemoryRow);
         } catch {
           // fallback below
@@ -1789,6 +1889,7 @@ export class T3MemoryDatabase {
 
     const clauses: string[] = [];
     const params: Array<string | number> = [];
+    if (!opts?.includeSuperseded) clauses.push('superseded_by IS NULL');
     if (opts?.category) {
       clauses.push('category = ?');
       params.push(opts.category);
@@ -1952,7 +2053,13 @@ function mapMemoryRow(row: Record<string, unknown>): MemoryNote {
     sourceConversationId: row.source_conversation_id ? String(row.source_conversation_id) : null,
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
+    supersededBy: row.superseded_by ? String(row.superseded_by) : null,
+    supersededAt: row.superseded_at ? Number(row.superseded_at) : null,
   };
+}
+
+export function normalizeMemoryKey(key: string): string {
+  return key.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-');
 }
 
 function passesFileBranchFilter(conv: ConversationRow, opts: SearchOptions): boolean {

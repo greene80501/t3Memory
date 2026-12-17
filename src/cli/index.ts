@@ -113,9 +113,10 @@ COMMANDS
   embed [--force]                      Build/update local ONNX semantic vectors (~768 KB in SQLite)
   dream [--llm] [--backend auto|codex|claude|ollama]
                                        Consolidate active projects/hosts/footprint (use --llm for AI-cleaned titles/summaries & profile)
-  remember <key> <title> <content> [--category fact|preference|project|machine|decision|workflow] [--workspace <p>]
+  remember <key> <title> <content> [--category ...] [--workspace <p>] [--supersedes <key,key>]
                                        Save a durable cross-agent memory note
-  memories [--query <q>]               List or search saved memory notes
+  memories [--query <q>] [--all]       List or search saved memory notes (--all includes retired ones)
+  memory-history <key>                 Show a memory's current and past versions
   setup-rules [--remove]               Install (or remove) global t3Memory instructions for Claude Code, Codex, and Antigravity
   help                                 Show this help`);
 }
@@ -435,8 +436,31 @@ export async function runCli(argv: string[]): Promise<void> {
         content,
         category: (typeof flags.category === 'string' ? flags.category : 'fact') as MemoryNote['category'],
         workspace: typeof flags.workspace === 'string' ? flags.workspace : null,
+        supersedes: typeof flags.supersedes === 'string' ? flags.supersedes.split(',').map((k) => k.trim()) : [],
       });
       console.log(`Saved memory "${note.title}" (${note.key}) -> ${getMemoryMarkdownPath()}`);
+      if (note.superseded.length) console.log(`Retired: ${note.superseded.join(', ')}`);
+      if (note.possibleConflicts.length) {
+        console.log(`Possibly conflicting (still active): ${note.possibleConflicts.map((m) => m.key).join(', ')} — use --supersedes to retire.`);
+      }
+      return;
+    }
+
+    if (cmd === 'memory-history') {
+      const key = positionals[0];
+      if (!key) {
+        console.error('Usage: t3memory memory-history <key>');
+        process.exitCode = 1;
+        return;
+      }
+      const h = db.getMemoryHistory(key);
+      if (h.current) {
+        console.log(`${h.current.supersededBy ? `RETIRED (superseded by ${h.current.supersededBy})` : 'ACTIVE'}: ${h.current.title} — ${h.current.content}`);
+      }
+      for (const v of h.versions) {
+        console.log(`  ${formatIsoDate(v.validFrom)} → ${formatIsoDate(v.validUntil)} [${v.reason}] ${v.title} — ${v.content}`);
+      }
+      if (!h.current && h.versions.length === 0) console.log(`No memory "${key}".`);
       return;
     }
 
@@ -445,6 +469,7 @@ export async function runCli(argv: string[]): Promise<void> {
         query: typeof flags.query === 'string' ? flags.query : positionals.join(' ') || undefined,
         category: typeof flags.category === 'string' ? flags.category : undefined,
         workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
+        includeSuperseded: Boolean(flags.all),
       });
       console.log(formatMemories(notes));
       return;
