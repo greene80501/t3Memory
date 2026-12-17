@@ -20,6 +20,7 @@ export * from './shared/types.js';
 export * from './shared/config.js';
 export * from './shared/rules.js';
 export * from './shared/vault.js';
+export { detectInstalledAgents, formatDoctorReport, formatMcpSnippets, runDoctor, runInit, runUninstall } from './cli/lifecycle.js';
 export * from './shared/text.js';
 export * from './sync/fingerprint.js';
 export * from './search/rerank.js';

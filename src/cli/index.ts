@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { formatDoctorReport, runDoctor, runInit, runUninstall } from './lifecycle.js';
 import { T3MemoryDatabase } from '../db/database.js';
 import { describeEmbedderStatus } from '../search/embeddings.js';
 import { formatConversationList, formatMemories, formatSearchHits, startMcpServer } from '../mcp/server.js';
@@ -135,6 +136,10 @@ COMMANDS
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
   setup-hooks [--remove]               Install a Claude Code SessionStart hook that injects the briefing
   setup-rules [--remove]               Install (or remove) global t3Memory instructions for Claude Code, Codex, and Antigravity
+  init [--no-embed] [--no-rules] [--no-hooks]
+                                       One-command onboarding: detect agents, sync, embed, install rules/hooks, print MCP configs
+  doctor [--json]                      Verify Node, SQLite/FTS5, embeddings, detected agents, rules, and config health
+  uninstall [--purge]                  Remove installed rules & hooks (--purge also deletes ~/.t3memory)
   help                                 Show this help`);
 }
 
@@ -192,6 +197,46 @@ export async function runCli(argv: string[]): Promise<void> {
     for (const r of results) {
       console.log(`  [${r.status}] (${r.agent}) ${r.filePath}`);
     }
+    return;
+  }
+
+  if (cmd === 'init') {
+    const out = await runInit({
+      noEmbed: Boolean(flags['no-embed']),
+      noRules: Boolean(flags['no-rules']),
+      noHooks: Boolean(flags['no-hooks']),
+      installClaudeHook: () => installClaudeSessionHook(false),
+    });
+    console.log(out);
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    let claudeHookInstalled: boolean | undefined;
+    const settingsFile = claudeSettingsPath();
+    if (fs.existsSync(settingsFile)) {
+      try {
+        claudeHookInstalled = fs.readFileSync(settingsFile, 'utf8').includes(HOOK_MARKER);
+      } catch {
+        claudeHookInstalled = false;
+      }
+    }
+    const rep = runDoctor({ claudeHookInstalled });
+    if (flags.json) {
+      console.log(JSON.stringify(rep, null, 2));
+    } else {
+      console.log(formatDoctorReport(rep));
+    }
+    if (!rep.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'uninstall') {
+    const out = runUninstall({
+      purge: Boolean(flags.purge),
+      removeClaudeHook: () => installClaudeSessionHook(true),
+    });
+    console.log(out);
     return;
   }
 
