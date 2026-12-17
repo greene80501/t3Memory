@@ -76,3 +76,37 @@ test('MCP list accepts file and branch filters', async () => {
     cleanupTempDir(tmp);
   }
 });
+
+test('SQLite schema drops duplicate idx_msg_conv_ord, uses contentless conversations_fts, and B-tree seeks file suffixes', () => {
+  const tmp = makeTempDir();
+  try {
+    const dbPath = path.join(tmp, 'memory.sqlite');
+    const db = new T3MemoryDatabase(dbPath);
+    seed(db);
+    assert.equal(db.verifyFtsIntegrity(), true);
+    db.close();
+
+    const raw = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const dupIdx = raw.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_msg_conv_ord'").get();
+      assert.equal(dupIdx, undefined, 'duplicate idx_msg_conv_ord must be absent');
+
+      const ftsDef = raw.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts'").get();
+      assert.match(String(ftsDef?.sql || ''), /contentless_delete\s*=\s*1/i);
+
+      const rev = 'src/auth.ts'.split('').reverse().join('');
+      const plan = raw
+        .prepare(
+          'EXPLAIN QUERY PLAN SELECT DISTINCT conversation_id FROM conversation_files WHERE reverse_path_lc = ? OR (reverse_path_lc >= ? AND reverse_path_lc < ?)',
+        )
+        .all(rev, `${rev}/`, `${rev}0`)
+        .map((r) => String(r.detail))
+        .join(' | ');
+      assert.match(plan, /SEARCH conversation_files USING INDEX idx_conv_files_rev/i);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    cleanupTempDir(tmp);
+  }
+});

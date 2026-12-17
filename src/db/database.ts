@@ -273,8 +273,7 @@ export class T3MemoryDatabase {
         UNIQUE(conversation_id, ordinal)
       );
 
-      CREATE INDEX IF NOT EXISTS idx_msg_conv_ord
-        ON messages(conversation_id, ordinal ASC);
+      DROP INDEX IF EXISTS idx_msg_conv_ord;
 
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY,
@@ -338,6 +337,7 @@ export class T3MemoryDatabase {
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         path_lc TEXT NOT NULL,
         basename_lc TEXT NOT NULL,
+        reverse_path_lc TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (conversation_id, path_lc)
       );
       CREATE INDEX IF NOT EXISTS idx_conv_files_basename ON conversation_files(basename_lc);
@@ -366,6 +366,8 @@ export class T3MemoryDatabase {
     } else {
       this.ensureFtsTablesV2();
     }
+    this.ensureContentlessConvFts();
+    this.ensureConversationFilesReverseIndex();
     this.backfillConversationFiles();
     this.fixShortIdCollisions();
     const memCols = new Set(
@@ -421,16 +423,17 @@ export class T3MemoryDatabase {
       const updConv = this.db.prepare(
         'UPDATE conversations SET title = ?, clean_title = ?, summary = ?, clean_summary = ?, body_preview = ? WHERE id = ?',
       );
-      const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?');
+      const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE rowid = ?');
       const insConvFts = this.db.prepare(
-        `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
+        `INSERT INTO conversations_fts (rowid, title, summary, workspace, files_touched, tags, body_preview)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       );
       const convRows = this.db
         .prepare(
-          'SELECT id, title, clean_title, summary, clean_summary, workspace, files_touched_json, tags_json, body_preview FROM conversations',
+          'SELECT rowid, id, title, clean_title, summary, clean_summary, workspace, files_touched_json, tags_json, body_preview FROM conversations',
         )
         .all() as Array<{
+        rowid: number;
         id: string;
         title: string;
         clean_title: string | null;
@@ -456,9 +459,9 @@ export class T3MemoryDatabase {
           preview !== c.body_preview
         ) {
           updConv.run(title, cleanTitle, summary, cleanSummary, preview, c.id);
-          delConvFts.run(c.id);
+          delConvFts.run(c.rowid);
           insConvFts.run(
-            c.id,
+            c.rowid,
             cleanTitle || title,
             cleanSummary || summary,
             c.workspace || '',
@@ -571,6 +574,90 @@ export class T3MemoryDatabase {
     }
   }
 
+  /** One-time upgrade: add reverse_path_lc + B-tree index on conversation_files for O(log N) suffix seeks. */
+  private ensureConversationFilesReverseIndex(): void {
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(conversation_files)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!cols.has('reverse_path_lc')) {
+      this.db.exec("ALTER TABLE conversation_files ADD COLUMN reverse_path_lc TEXT NOT NULL DEFAULT ''");
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_conv_files_rev ON conversation_files(reverse_path_lc)');
+    if (this.getMeta('conversation_files_rev_backfilled') === '1') return;
+    const rows = this.db
+      .prepare("SELECT conversation_id, path_lc FROM conversation_files WHERE reverse_path_lc = ''")
+      .all() as Array<{ conversation_id: string; path_lc: string }>;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const upd = this.db.prepare(
+        'UPDATE conversation_files SET reverse_path_lc = ? WHERE conversation_id = ? AND path_lc = ?',
+      );
+      for (const r of rows) {
+        upd.run(reverseString(r.path_lc), r.conversation_id, r.path_lc);
+      }
+      this.setMeta('conversation_files_rev_backfilled', '1');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** One-time upgrade: convert legacy content-storing conversations_fts to contentless_delete=1 keyed by rowid. */
+  private ensureContentlessConvFts(): void {
+    if (this.getMeta('conv_fts_contentless_v1') === '1') return;
+    const ftsSql = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversations_fts'")
+      .get() as { sql?: string } | undefined;
+    if (ftsSql?.sql && ftsSql.sql.includes('contentless_delete')) {
+      this.setMeta('conv_fts_contentless_v1', '1');
+      return;
+    }
+
+    const existingConvs = this.db
+      .prepare(
+        `SELECT rowid, title, summary, clean_title, clean_summary, workspace, files_touched_json, tags_json, body_preview
+         FROM conversations`,
+      )
+      .all() as Array<{
+      rowid: number;
+      title: string;
+      summary: string;
+      clean_title: string | null;
+      clean_summary: string | null;
+      workspace: string | null;
+      files_touched_json: string;
+      tags_json: string;
+      body_preview: string;
+    }>;
+
+    this.db.exec('DROP TABLE IF EXISTS conversations_fts');
+    this.ensureFtsTablesV2();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ins = this.db.prepare(
+        `INSERT INTO conversations_fts (rowid, title, summary, workspace, files_touched, tags, body_preview)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const c of existingConvs) {
+        ins.run(
+          c.rowid,
+          c.clean_title || c.title,
+          c.clean_summary || c.summary,
+          c.workspace ?? '',
+          safeParseStringArray(c.files_touched_json).join(' '),
+          safeParseStringArray(c.tags_json).join(' '),
+          c.body_preview || '',
+        );
+      }
+      this.setMeta('conv_fts_contentless_v1', '1');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   /** One-time fill of conversation_files from files_touched_json for databases created before it existed. */
   private backfillConversationFiles(): void {
     if (this.getMeta('conversation_files_backfilled') === '1') return;
@@ -581,12 +668,12 @@ export class T3MemoryDatabase {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const ins = this.db.prepare(
-        'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc) VALUES (?, ?, ?)',
+        'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc, reverse_path_lc) VALUES (?, ?, ?, ?)',
       );
       for (const r of rows) {
         for (const f of safeParseStringArray(r.files_touched_json)) {
           const n = normalizeFileKey(f);
-          if (n) ins.run(r.id, n.path, n.base);
+          if (n) ins.run(r.id, n.path, n.base, reverseString(n.path));
         }
       }
       this.setMeta('conversation_files_backfilled', '1');
@@ -601,13 +688,20 @@ export class T3MemoryDatabase {
   public findConversationIdsByFile(file: string): Set<string> {
     const n = normalizeFileKey(file);
     if (!n) return new Set();
-    const rows = (
-      n.path.includes('/')
-        ? this.db
-            .prepare("SELECT DISTINCT conversation_id FROM conversation_files WHERE path_lc = ? OR path_lc LIKE ? ESCAPE '\\'")
-            .all(n.path, `%/${escapeLike(n.path)}`)
-        : this.db.prepare('SELECT DISTINCT conversation_id FROM conversation_files WHERE basename_lc = ?').all(n.base)
-    ) as Array<{ conversation_id: string }>;
+    let rows: Array<{ conversation_id: string }>;
+    if (n.path.includes('/')) {
+      const rev = reverseString(n.path);
+      // ASCII '/' is 47, '0' is 48 -> [rev+'/', rev+'0') is an exact B-tree prefix range for `%/<path>`
+      rows = this.db
+        .prepare(
+          'SELECT DISTINCT conversation_id FROM conversation_files WHERE reverse_path_lc = ? OR (reverse_path_lc >= ? AND reverse_path_lc < ?)',
+        )
+        .all(rev, `${rev}/`, `${rev}0`) as Array<{ conversation_id: string }>;
+    } else {
+      rows = this.db
+        .prepare('SELECT DISTINCT conversation_id FROM conversation_files WHERE basename_lc = ?')
+        .all(n.base) as Array<{ conversation_id: string }>;
+    }
     return new Set(rows.map((r) => String(r.conversation_id)));
   }
 
@@ -616,13 +710,14 @@ export class T3MemoryDatabase {
       CREATE INDEX IF NOT EXISTS idx_conv_short_id ON conversations(short_id);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
-        conversation_id UNINDEXED,
         title,
         summary,
         workspace,
         files_touched,
         tags,
         body_preview,
+        content = '',
+        contentless_delete = 1,
         tokenize = 'porter unicode61 remove_diacritics 2',
         prefix = '2 3'
       );
@@ -688,10 +783,11 @@ export class T3MemoryDatabase {
     // Repopulate FTS tables cleanly from existing rows
     const existingConvs = this.db
       .prepare(
-        `SELECT id, title, summary, clean_title, clean_summary, workspace, files_touched_json, tags_json, body_preview, is_subagent, mirror_of
+        `SELECT rowid, id, title, summary, clean_title, clean_summary, workspace, files_touched_json, tags_json, body_preview, is_subagent, mirror_of
          FROM conversations`,
       )
       .all() as Array<{
+        rowid: number;
         id: string;
         title: string;
         summary: string;
@@ -709,7 +805,7 @@ export class T3MemoryDatabase {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         const insConvFts = this.db.prepare(
-          `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
+          `INSERT INTO conversations_fts (rowid, title, summary, workspace, files_touched, tags, body_preview)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         );
         const insMsgFts = this.db.prepare('INSERT INTO messages_fts (rowid, content) VALUES (?, ?)');
@@ -720,7 +816,7 @@ export class T3MemoryDatabase {
           const files = safeParseStringArray(c.files_touched_json).join(' ');
           const tags = safeParseStringArray(c.tags_json).join(' ');
           insConvFts.run(
-            c.id,
+            c.rowid,
             c.clean_title || c.title,
             c.clean_summary || c.summary,
             c.workspace ?? '',
@@ -833,8 +929,8 @@ export class T3MemoryDatabase {
    * External-content FTS rows must be deleted with the original text before the messages go.
    */
   public deleteConversation(id: string): boolean {
-    const exists = this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id);
-    if (!exists) return false;
+    const existing = this.db.prepare('SELECT rowid FROM conversations WHERE id = ?').get(id) as { rowid: number } | undefined;
+    if (!existing) return false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const del = this.db.prepare("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)");
@@ -842,7 +938,7 @@ export class T3MemoryDatabase {
         .prepare('SELECT id, content FROM messages WHERE conversation_id = ? AND is_fts_indexed = 1')
         .all(id) as Array<{ id: number; content: string }>;
       for (const r of rows) del.run(r.id, r.content);
-      this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM conversations_fts WHERE rowid = ?').run(existing.rowid);
       this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
       this.db.prepare('DELETE FROM embeddings WHERE conversation_id = ?').run(id);
       this.db.prepare('DELETE FROM chunk_embeddings WHERE conversation_id = ?').run(id);
@@ -977,7 +1073,8 @@ export class T3MemoryDatabase {
       "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)",
     );
     const delMsgs = this.db.prepare('DELETE FROM messages WHERE conversation_id = ?');
-    const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?');
+    const getConvRowid = this.db.prepare('SELECT rowid FROM conversations WHERE id = ?');
+    const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE rowid = ?');
 
     const insMsg = this.db.prepare(`
       INSERT INTO messages (conversation_id, ordinal, role, content, tool_summary, model, is_fts_indexed, created_at)
@@ -986,13 +1083,13 @@ export class T3MemoryDatabase {
     const insMsgFts = this.db.prepare('INSERT INTO messages_fts (rowid, content) VALUES (?, ?)');
     const insConvFts = this.db.prepare(`
       INSERT INTO conversations_fts (
-        conversation_id, title, summary, workspace, files_touched, tags, body_preview
+        rowid, title, summary, workspace, files_touched, tags, body_preview
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
     const delConvFiles = this.db.prepare('DELETE FROM conversation_files WHERE conversation_id = ?');
     const insConvFile = this.db.prepare(
-      'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc) VALUES (?, ?, ?)',
+      'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc, reverse_path_lc) VALUES (?, ?, ?, ?)',
     );
 
     let count = 0;
@@ -1048,13 +1145,15 @@ export class T3MemoryDatabase {
           now,
         );
 
+        const convRow = getConvRowid.get(conv.id) as { rowid: number };
+
         // External-content FTS5 requires deleting old FTS entries BEFORE deleting rows from `messages`
         const oldIndexed = getOldIndexedMsgs.all(conv.id) as Array<{ id: number; content: string }>;
         for (const old of oldIndexed) {
           delMsgFtsRow.run(old.id, old.content);
         }
         delMsgs.run(conv.id);
-        delConvFts.run(conv.id);
+        delConvFts.run(convRow.rowid);
 
         // Only index canonical (non-mirror, non-subagent) messages into messages_fts
         const shouldIndexMsgs = !conv.isSubagent && !conv.mirrorOf;
@@ -1079,11 +1178,11 @@ export class T3MemoryDatabase {
         delConvFiles.run(conv.id);
         for (const f of conv.filesTouched) {
           const n = normalizeFileKey(f);
-          if (n) insConvFile.run(conv.id, n.path, n.base);
+          if (n) insConvFile.run(conv.id, n.path, n.base, reverseString(n.path));
         }
 
         insConvFts.run(
-          conv.id,
+          convRow.rowid,
           prevClean?.clean_title || conv.title,
           prevClean?.clean_summary || conv.summary,
           ws ?? '',
@@ -1116,24 +1215,26 @@ export class T3MemoryDatabase {
         .run(ct || null, cs || null, conv.id);
 
       const previewRow = this.db
-        .prepare('SELECT body_preview FROM conversations WHERE id = ?')
-        .get(conv.id) as { body_preview: string } | undefined;
+        .prepare('SELECT rowid, body_preview FROM conversations WHERE id = ?')
+        .get(conv.id) as { rowid: number; body_preview: string } | undefined;
 
-      this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?').run(conv.id);
-      this.db
-        .prepare(
-          `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          conv.id,
-          ct || conv.title,
-          cs || conv.summary,
-          conv.workspace ?? '',
-          conv.filesTouched.join(' '),
-          conv.tags.join(' '),
-          previewRow?.body_preview ?? '',
-        );
+      if (previewRow) {
+        this.db.prepare('DELETE FROM conversations_fts WHERE rowid = ?').run(previewRow.rowid);
+        this.db
+          .prepare(
+            `INSERT INTO conversations_fts (rowid, title, summary, workspace, files_touched, tags, body_preview)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            previewRow.rowid,
+            ct || conv.title,
+            cs || conv.summary,
+            conv.workspace ?? '',
+            conv.filesTouched.join(' '),
+            conv.tags.join(' '),
+            previewRow.body_preview ?? '',
+          );
+      }
 
       this.db.exec('COMMIT');
       this.vocabCache = null;
@@ -1641,8 +1742,9 @@ export class T3MemoryDatabase {
       try {
         const rows = this.db
           .prepare(
-            `SELECT conversation_id
+            `SELECT c.id AS conversation_id
              FROM conversations_fts
+             JOIN conversations c ON c.rowid = conversations_fts.rowid
              WHERE conversations_fts MATCH ?
              ORDER BY bm25(conversations_fts, 10.0, 5.0, 4.0, 3.0, 4.0, 1.0) ASC
              LIMIT ?`,
@@ -2400,8 +2502,8 @@ export function normalizeFileKey(file: string): { path: string; base: string } |
   return { path: p, base };
 }
 
-function escapeLike(s: string): string {
-  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+function reverseString(s: string): string {
+  return s.split('').reverse().join('');
 }
 
 function safeParseStringArray(val: unknown): string[] {
