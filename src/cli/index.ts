@@ -102,9 +102,9 @@ COMMANDS
   sync [--force] [--source <name>] [--no-embed]
                                        Sync conversations from Codex, Claude Code, Antigravity, T3 Code, OpenCode + imports
   status                               Show indexed stats by source, database path, and configured extra sources
-  list [--source <src>] [--workspace <p>] [--when today|yesterday|this-week|7d] [--limit N] [--all]
+  list [--source <src>] [--workspace <p>] [--file <name>] [--branch <b>] [--when today|yesterday|this-week|7d] [--limit N] [--all]
                                        List recent conversations with summaries
-  search <query> [--source <src>] [--workspace <p>] [--when ...] [--limit N] [--no-vectors] [--all]
+  search <query> [--source <src>] [--workspace <p>] [--file <name>] [--branch <b>] [--when ...] [--limit N] [--no-vectors] [--all]
                                        Hybrid FTS5 + local ONNX vector search across all conversations
   read <id> [--mode outline|messages] [--around N] [--focus <q>] [--turns N] [--from-end] [--max-chars N]
                                        Read a conversation cleanly (supports short IDs like c:a1b2c3d4)
@@ -203,6 +203,8 @@ export async function runCli(argv: string[]): Promise<void> {
       const range = typeof flags.when === 'string' ? parseRelativeTimeRange(flags.when) : {};
       const rows = db.listConversations({
         source: typeof flags.source === 'string' ? (flags.source as AgentSource) : undefined,
+        file: typeof flags.file === 'string' ? flags.file : undefined,
+        branch: typeof flags.branch === 'string' ? flags.branch : undefined,
         workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,
         sinceMs: typeof flags.since === 'string' ? parseTimestampMs(flags.since) : range.sinceMs,
         untilMs: range.untilMs,
@@ -225,6 +227,8 @@ export async function runCli(argv: string[]): Promise<void> {
       const range = typeof flags.when === 'string' ? parseRelativeTimeRange(flags.when) : {};
       const hits = await engine.searchHybrid({
         query,
+        file: typeof flags.file === 'string' ? flags.file : undefined,
+        branch: typeof flags.branch === 'string' ? flags.branch : undefined,
         useVectors: !flags['no-vectors'],
         source: typeof flags.source === 'string' ? (flags.source as AgentSource) : undefined,
         workspace: typeof flags.workspace === 'string' ? flags.workspace : undefined,

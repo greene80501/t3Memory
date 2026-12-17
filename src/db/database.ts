@@ -28,6 +28,10 @@ const SCHEMA_VERSION = 2;
 
 export interface ListOptions {
   source?: AgentSource;
+  /** Only conversations that touched this file (path suffix or bare filename). */
+  file?: string;
+  /** Only conversations on this git branch (exact, case-insensitive). */
+  branch?: string;
   workspace?: string;
   sinceMs?: number;
   untilMs?: number;
@@ -39,6 +43,10 @@ export interface ListOptions {
 
 export interface SearchOptions {
   query: string;
+  file?: string;
+  branch?: string;
+  /** Internal: conversation ids resolved from `file`. */
+  allowedIds?: Set<string> | null;
   queryVector?: Float32Array | null;
   source?: AgentSource;
   workspace?: string;
@@ -271,6 +279,15 @@ export class T3MemoryDatabase {
         PRIMARY KEY (conversation_id, chunk_index)
       );
 
+      CREATE TABLE IF NOT EXISTS conversation_files (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        path_lc TEXT NOT NULL,
+        basename_lc TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, path_lc)
+      );
+      CREATE INDEX IF NOT EXISTS idx_conv_files_basename ON conversation_files(basename_lc);
+      CREATE INDEX IF NOT EXISTS idx_conv_branch ON conversations(git_branch);
+
       CREATE TABLE IF NOT EXISTS meta_kv (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -289,6 +306,47 @@ export class T3MemoryDatabase {
     } else {
       this.ensureFtsTablesV2();
     }
+    this.backfillConversationFiles();
+  }
+
+  /** One-time fill of conversation_files from files_touched_json for databases created before it existed. */
+  private backfillConversationFiles(): void {
+    if (this.getMeta('conversation_files_backfilled') === '1') return;
+    const rows = this.db.prepare('SELECT id, files_touched_json FROM conversations').all() as Array<{
+      id: string;
+      files_touched_json: string;
+    }>;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ins = this.db.prepare(
+        'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc) VALUES (?, ?, ?)',
+      );
+      for (const r of rows) {
+        for (const f of safeParseStringArray(r.files_touched_json)) {
+          const n = normalizeFileKey(f);
+          if (n) ins.run(r.id, n.path, n.base);
+        }
+      }
+      this.setMeta('conversation_files_backfilled', '1');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Conversation ids that touched a file (matches full path suffix or bare filename, case-insensitive). */
+  public findConversationIdsByFile(file: string): Set<string> {
+    const n = normalizeFileKey(file);
+    if (!n) return new Set();
+    const rows = (
+      n.path.includes('/')
+        ? this.db
+            .prepare("SELECT DISTINCT conversation_id FROM conversation_files WHERE path_lc = ? OR path_lc LIKE ? ESCAPE '\\'")
+            .all(n.path, `%/${escapeLike(n.path)}`)
+        : this.db.prepare('SELECT DISTINCT conversation_id FROM conversation_files WHERE basename_lc = ?').all(n.base)
+    ) as Array<{ conversation_id: string }>;
+    return new Set(rows.map((r) => String(r.conversation_id)));
   }
 
   private ensureFtsTablesV2(): void {
@@ -593,6 +651,11 @@ export class T3MemoryDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
+    const delConvFiles = this.db.prepare('DELETE FROM conversation_files WHERE conversation_id = ?');
+    const insConvFile = this.db.prepare(
+      'INSERT OR IGNORE INTO conversation_files (conversation_id, path_lc, basename_lc) VALUES (?, ?, ?)',
+    );
+
     let count = 0;
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
@@ -672,6 +735,12 @@ export class T3MemoryDatabase {
           if (willIndex === 1) {
             insMsgFts.run(Number(info.lastInsertRowid), msg.content);
           }
+        }
+
+        delConvFiles.run(conv.id);
+        for (const f of conv.filesTouched) {
+          const n = normalizeFileKey(f);
+          if (n) insConvFile.run(conv.id, n.path, n.base);
         }
 
         insConvFts.run(
@@ -922,6 +991,16 @@ export class T3MemoryDatabase {
       clauses.push('updated_at <= ?');
       params.push(opts.untilMs);
     }
+    if (opts.branch?.trim()) {
+      clauses.push('LOWER(git_branch) = ?');
+      params.push(opts.branch.trim().toLowerCase());
+    }
+    if (opts.file?.trim()) {
+      const ids = [...this.findConversationIdsByFile(opts.file)];
+      if (ids.length === 0) return [];
+      clauses.push(`id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 1000));
@@ -1152,6 +1231,8 @@ export class T3MemoryDatabase {
     if (!rawQuery) {
       return this.listConversations({
         source: opts.source,
+        file: opts.file,
+        branch: opts.branch,
         workspace: opts.workspace,
         sinceMs: opts.sinceMs,
         untilMs: opts.untilMs,
@@ -1162,6 +1243,9 @@ export class T3MemoryDatabase {
     }
 
     const limit = Math.max(1, Math.min(opts.limit ?? 6, 50));
+    const fileIds = opts.file?.trim() ? this.findConversationIdsByFile(opts.file) : null;
+    if (fileIds && fileIds.size === 0) return [];
+    opts = { ...opts, allowedIds: fileIds };
     const parsed = parseSearchQuery(rawQuery);
     const hits = this.runHybridRrfSearch(parsed, opts, limit);
     if (hits.length === 0) {
@@ -1337,6 +1421,7 @@ export class T3MemoryDatabase {
         continue;
       }
       if (filterWs && !(conv.workspace || '').toLowerCase().includes(filterWs)) continue;
+      if (!passesFileBranchFilter(conv, opts)) continue;
       if (typeof opts.sinceMs === 'number' && conv.updatedAt < opts.sinceMs) continue;
       if (typeof opts.untilMs === 'number' && conv.updatedAt > opts.untilMs) continue;
 
@@ -1510,6 +1595,7 @@ export class T3MemoryDatabase {
         continue;
       }
       if (filterWs && !(conv.workspace || '').toLowerCase().includes(filterWs)) continue;
+      if (!passesFileBranchFilter(conv, opts)) continue;
       out.push({ conversation: conv, score: 0.5, snippets: [] });
       if (out.length >= limit) break;
     }
@@ -1830,6 +1916,25 @@ function mapMemoryRow(row: Record<string, unknown>): MemoryNote {
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
   };
+}
+
+function passesFileBranchFilter(conv: ConversationRow, opts: SearchOptions): boolean {
+  const allowed = opts.allowedIds;
+  if (allowed && !allowed.has(conv.id)) return false;
+  if (opts.branch?.trim() && (conv.gitBranch ?? '').toLowerCase() !== opts.branch.trim().toLowerCase()) return false;
+  return true;
+}
+
+/** Lowercased forward-slash path + basename used for file lookups. */
+export function normalizeFileKey(file: string): { path: string; base: string } | null {
+  const p = file.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
+  if (!p) return null;
+  const base = p.split('/').pop() || p;
+  return { path: p, base };
+}
+
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
 function safeParseStringArray(val: unknown): string[] {

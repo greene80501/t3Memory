@@ -34,8 +34,8 @@ const DEFAULT_INLINE_CHAR_BUDGET = 3800;
 const MCP_INSTRUCTIONS = [
   't3Memory: unified cross-agent chat history (Codex, Claude Code, Antigravity, T3 Code, OpenCode) + persistent memory.',
   'Use proactively when the user mentions past chats, projects, setups, preferences, or prior work.',
-  'Calls: search({query, when?, boostWorkspace?}) | list({source?, when?, limit?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"dream"|"embed"|"sync"|"status"}).',
-  'Short IDs (e.g. c:a1b2c3d4, cc:e5f6a7b8, t3:12345678) work directly in read({id}). For long chats, pass around:<ordinal>, focus:"<terms>", or mode:"outline".',
+  'Calls: search({query, when?, file?, boostWorkspace?}) | list({source?, when?, file?, branch?, limit?}) | read({id, mode?:"outline"|"messages", around?, focus?, fromEnd?}) | context({workspace?, topic?}) | memory({action:"get"|"save"|"delete"|"dream"|"embed"|"sync"|"status"}).',
+  '"Which chat changed auth.ts?" -> list({file:"auth.ts"}). Short IDs (e.g. c:a1b2c3d4, cc:e5f6a7b8, t3:12345678) work directly in read({id}). For long chats, pass around:<ordinal>, focus:"<terms>", or mode:"outline".',
 ].join('\n');
 
 function shortWorkspace(ws: string | null, full = false): string | null {
@@ -179,6 +179,8 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       cwd: z.string().optional(),
       when: z.string().optional().describe('today|yesterday|this-week|last-month|7d'),
       since: z.string().optional(),
+      file: z.string().optional().describe('Chats that touched this file, e.g. "auth.ts" or "src/auth.ts".'),
+      branch: z.string().optional(),
       limit: z.number().int().min(1).max(50).optional(),
       offset: z.number().int().min(0).optional(),
       detail: z.enum(['compact', 'full']).optional(),
@@ -190,6 +192,8 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       const sinceMs = args.since ? parseTimestampMs(args.since) : range.sinceMs;
       const rows = engine.db.listConversations({
         source: args.source as AgentSource | undefined,
+        file: args.file,
+        branch: args.branch,
         workspace: args.workspace ?? args.cwd,
         sinceMs: sinceMs || undefined,
         untilMs: range.untilMs,
@@ -218,6 +222,8 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       cwd: z.string().optional(),
       when: z.string().optional().describe('today|yesterday|this-week|last-month|7d'),
       since: z.string().optional(),
+      file: z.string().optional().describe('Only chats that touched this file.'),
+      branch: z.string().optional(),
       limit: z.number().int().min(1).max(30).optional(),
       detail: z.enum(['compact', 'full']).optional(),
       includeCatalogOnly: z.boolean().optional(),
@@ -229,6 +235,8 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       const sinceMs = args.since ? parseTimestampMs(args.since) : range.sinceMs;
       const hits = await engine.searchHybrid({
         query,
+        file: args.file,
+        branch: args.branch,
         source: args.source as AgentSource | undefined,
         workspace: args.workspace,
         boostWorkspace: args.boostWorkspace ?? args.cwd,
