@@ -8,9 +8,10 @@ test('MCP resources expose memory, recent chats, workspace briefings, and conver
   const tmp = makeTempDir();
   try {
     const db = new T3MemoryDatabase(path.join(tmp, 'memory.sqlite'));
+    const now = Date.now();
     db.upsertConversations([
-      makeConv('codex', 'r1', { title: 'Kafka consumer lag alerting', workspace: 'C:/Repos/streams' }),
-      makeConv('claude-code', 'r2', { title: 'Terraform module refactor', workspace: 'C:/Repos/infra' }),
+      makeConv('codex', 'r1', { title: 'Kafka consumer lag alerting', workspace: 'C:/Repos/streams', updatedAt: now }),
+      makeConv('claude-code', 'r2', { title: 'Terraform module refactor', workspace: 'C:/Repos/infra', updatedAt: now - 10_000 }),
     ]);
     db.saveMemory({ key: 'project/streams', title: 'Streams project', content: 'Kafka pipelines, owned by me.', category: 'project', workspace: 'C:/Repos/streams' });
     db.close();
