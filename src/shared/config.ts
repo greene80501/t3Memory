@@ -94,10 +94,10 @@ export function normalizeWorkspacePath(raw: string | null | undefined): string |
   } else if (cleaned.startsWith('\\\\?\\')) {
     cleaned = cleaned.slice(4);
   }
-  // Convert file:/// URI to local path
+  // Convert file:/// URI to local path (Windows drive URIs have no leading slash; POSIX paths do)
   if (cleaned.startsWith('file:///')) {
     cleaned = decodeURIComponent(cleaned.slice('file:///'.length));
-    if (process.platform !== 'win32' && !cleaned.startsWith('/')) {
+    if (!cleaned.startsWith('/') && !/^[a-zA-Z]:(?:[\\/]|$)/.test(cleaned)) {
       cleaned = '/' + cleaned;
     }
   }

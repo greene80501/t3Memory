@@ -24,13 +24,13 @@ jobs:
     env:
       T3MEMORY_MODELS_DIR: ${{ github.workspace }}/.models
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - name: Cache embedding model
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .models
           key: models-bge-small-en-v1.5-q8
