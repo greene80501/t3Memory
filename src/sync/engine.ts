@@ -14,6 +14,7 @@ import {
 } from '../search/embeddings.js';
 import { rerankHits } from '../search/rerank.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
+import { maybeRunMemoryMaintenance } from './maintenance.js';
 import { computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit, SyncReport } from '../shared/types.js';
 
@@ -287,6 +288,7 @@ export class T3MemoryEngine {
     setImmediate(() => {
       try {
         this.afterSync(this.syncAllTracked());
+        if (this.backgroundEmbed) maybeRunMemoryMaintenance(this.db, cfg.autoMaintainHours);
       } catch {
         // non-fatal
       } finally {

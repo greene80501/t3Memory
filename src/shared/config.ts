@@ -42,6 +42,7 @@ export function loadConfig(): T3MemoryConfig {
     autoEmbed: true,
     freshCheckMinIntervalMs: 750,
     rerank: false,
+    autoMaintainHours: 24,
   };
   const cfgPath = getConfigPath();
   if (!fs.existsSync(cfgPath)) return defaults;
@@ -59,6 +60,10 @@ export function loadConfig(): T3MemoryConfig {
           ? parsed.freshCheckMinIntervalMs
           : defaults.freshCheckMinIntervalMs,
       rerank: Boolean(parsed.rerank),
+      autoMaintainHours:
+        typeof parsed.autoMaintainHours === 'number' && parsed.autoMaintainHours >= 0
+          ? parsed.autoMaintainHours
+          : defaults.autoMaintainHours,
       autoEmbed: parsed.autoEmbed === undefined ? defaults.autoEmbed : Boolean(parsed.autoEmbed),
     };
   } catch {

@@ -1768,6 +1768,33 @@ export class T3MemoryDatabase {
     return { ...note, superseded, possibleConflicts: this.findMemoryConflicts(note) };
   }
 
+  /** Retire an active memory without deleting it (kept in memory_history). */
+  public retireMemory(key: string, supersededBy: string): boolean {
+    const k = normalizeMemoryKey(key);
+    const old = this.db.prepare('SELECT * FROM memories WHERE mem_key = ? AND superseded_by IS NULL').get(k) as
+      | Record<string, unknown>
+      | undefined;
+    if (!old) return false;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO memory_history (mem_key, title, content, category, valid_from, valid_until, reason)
+           VALUES (?, ?, ?, ?, ?, ?, 'superseded')`,
+        )
+        .run(k, String(old.title), String(old.content), String(old.category), Number(old.updated_at), now);
+      this.db.prepare('UPDATE memories SET superseded_by = ?, superseded_at = ? WHERE id = ?').run(supersededBy, now, String(old.id));
+      this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(String(old.id));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.exportMemoryMarkdown();
+    return true;
+  }
+
   /** Active memories in the same category/workspace whose title overlaps strongly with `note`. */
   public findMemoryConflicts(note: Pick<MemoryNote, 'key' | 'title' | 'category' | 'workspace'>): MemoryNote[] {
     const words = (t: string) =>

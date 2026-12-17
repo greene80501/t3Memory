@@ -17,6 +17,7 @@ import {
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
 import type { AgentSource, ExtraImportSource, MemoryNote } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
+import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
 
@@ -160,6 +161,7 @@ COMMANDS
   remember <key> <title> <content> [--category ...] [--workspace <p>] [--supersedes <key,key>]
                                        Save a durable cross-agent memory note
   memories [--query <q>] [--all]       List or search saved memory notes (--all includes retired ones)
+  maintain                             Retire duplicate memories and refresh auto-dream memories (runs daily in the MCP server)
   memory-history <key>                 Show a memory's current and past versions
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
   setup-hooks [--remove]               Install a Claude Code SessionStart hook that injects the briefing
@@ -521,6 +523,14 @@ export async function runCli(argv: string[]): Promise<void> {
       if (note.possibleConflicts.length) {
         console.log(`Possibly conflicting (still active): ${note.possibleConflicts.map((m) => m.key).join(', ')} — use --supersedes to retire.`);
       }
+      return;
+    }
+
+    if (cmd === 'maintain') {
+      const rep = runMemoryMaintenance(db);
+      console.log(
+        `Maintenance: retired ${rep.duplicatesRetired.length} duplicate memor${rep.duplicatesRetired.length === 1 ? 'y' : 'ies'}${rep.duplicatesRetired.length ? ` (${rep.duplicatesRetired.join(', ')})` : ''}; refreshed ${rep.dreamMemories} auto-dream memories.`,
+      );
       return;
     }
 

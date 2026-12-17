@@ -129,6 +129,8 @@ export interface T3MemoryConfig {
   freshCheckMinIntervalMs: number;
   /** Re-rank top search results with a local cross-encoder (default false). */
   rerank: boolean;
+  /** Hours between automatic memory maintenance passes in the MCP server (default 24, 0 = off). */
+  autoMaintainHours: number;
 }
 
 export interface SyncReport {
