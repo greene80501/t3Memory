@@ -1,23 +1,30 @@
 {
   "name": "t3memory",
   "version": "0.4.0",
-  "description": "Unified cross-agent conversation history & memory MCP server for T3 Code, Codex, Claude Code, Antigravity, OpenCode, Cursor, Windsurf, Gemini CLI, Cline, Roo Code, Aider, and Continue.",
+  "description": "Cross-agent memory & chat history MCP server for T3 Code — instant local hybrid search across Codex, Claude Code, Antigravity, Cursor, OpenCode, Windsurf, Gemini CLI, Cline, Roo Code, Aider, and Continue.",
   "keywords": [
+    "t3-code",
+    "t3code",
     "mcp",
     "mcp-server",
-    "t3-code",
+    "agent-memory",
+    "ai-agents",
+    "coding-agent",
     "codex",
     "claude-code",
     "antigravity",
     "cursor",
+    "opencode",
     "windsurf",
+    "gemini-cli",
     "sqlite",
     "fts5",
-    "agent-memory",
-    "ai-agents"
+    "onnx",
+    "local-first",
+    "semantic-search"
   ],
   "license": "MIT",
-  "author": "greene80501",
+  "author": "Wyatt Greene <152511573+greene80501@users.noreply.github.com> (https://github.com/greene80501)",
   "repository": {
     "type": "git",
     "url": "https://github.com/greene80501/t3Memory.git"

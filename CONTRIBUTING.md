@@ -19,8 +19,8 @@ On Windows PowerShell where script execution policies restrict `npm.ps1`, invoke
 ### Repo Layout
 
 - `src/adapters/` — One file per coding agent (`codex.ts`, `claude.ts`, `t3code.ts`, `antigravity.ts`, `opencode.ts`, `cursor.ts`, `windsurf.ts`, `cline.ts`, `gemini-cli.ts`, `aider.ts`, `continue.ts`, `extra.ts`) plus shared helpers in `common.ts` and registration in `registry.ts`.
-- `src/db/database.ts` — SQLite WAL schema, external-content FTS5 (`prefix='2 3'`), hybrid RRF search, memory superseding, and tombstones.
-- `src/search/` — Lexical query parsing/fuzzy/concepts (`ranking.ts`), optional local ONNX embeddings (`embeddings.ts`), and opt-in cross-encoder re-ranking (`rerank.ts`).
+- `src/db/database.ts` — SQLite WAL schema, external-content `messages_fts` (`prefix='2 3'`), contentless `conversations_fts`, Int8 vector storage, reversed-path file index, hybrid RRF search, memory superseding, and tombstones.
+- `src/search/` — Lexical query parsing/fuzzy/concepts & confidence gate (`ranking.ts`), direct `onnxruntime-node` loader (`onnx-runtime.ts`), pure-JS BERT WordPiece tokenizer (`tokenizer.ts`), Int8 embeddings & worker thread (`embeddings.ts`, `embed-worker.ts`), shared loopback embedding daemon (`embed-daemon.ts`), and opt-in cross-encoder re-ranking (`rerank.ts`).
 - `src/sync/` — Sync orchestration (`engine.ts`), stat-only dirty checks (`fingerprint.ts`), dream consolidation (`dream.ts`), daily maintenance (`maintenance.ts`), workspace briefings (`brief.ts`), SSH remote sync (`remote.ts`), export (`export.ts`), and usage analytics (`stats.ts`).
 - `src/mcp/server.ts` — MCP stdio server (5 tools, resources, and `brief` prompt).
 - `src/web/server.ts` — Zero-dependency `127.0.0.1` local web UI.
@@ -34,7 +34,7 @@ Most adapters take **80–150 lines** using the shared helpers in `src/adapters/
 1. **Add the source ID** in three places:
    - `AgentSource` union in `src/shared/types.ts`
    - Short-ID prefix map in `src/shared/text.ts` (`makeShortId`)
-   - `SOURCE_ENUM` in `src/mcp/server.ts`
+   - `VALID_SOURCES` in `src/mcp/server.ts`
 2. **Create `src/adapters/<agent>.ts`**:
    - Accept `(db: T3MemoryDatabase, dirOrOpts, opts?: AdapterOptions): AdapterSyncResult`.
    - Use `openExternalSqliteReadOnly()` from `src/db/database.ts` if reading an external SQLite DB (so you never lock a running IDE).
@@ -44,6 +44,7 @@ Most adapters take **80–150 lines** using the shared helpers in `src/adapters/
 3. **Register & export it**:
    - Add an entry to `ADDITIONAL_AGENT_ADAPTERS` in `src/adapters/registry.ts`.
    - Export the sync function from `src/index.ts`.
+   - Add a stat-only fingerprint helper in `src/sync/fingerprint.ts` so warm syncs stay `<1 ms` when untouched.
    - Add detection in `detectInstalledAgents()` inside `src/cli/lifecycle.ts`.
 4. **Add a synthetic fixture test**:
    - Never commit real personal chat logs, UUIDs, usernames, IPs, or local home paths.
