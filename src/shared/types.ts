@@ -110,6 +110,8 @@ export interface T3MemoryConfig {
   extraSources: ExtraImportSource[];
   includeSubagents: boolean;
   autoSyncMinIntervalMs: number;
+  /** Build semantic vectors for new/changed chats in the background after each sync (default true). */
+  autoEmbed: boolean;
 }
 
 export interface SyncReport {

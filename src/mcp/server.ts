@@ -435,6 +435,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
 
       if (args.action === 'sync') {
         const rep = engine.syncAll({ force: args.force ?? false });
+        engine.afterSync(rep);
         const lines = [
           `Synced in ${rep.durationMs}ms (${rep.totals.withBody} readable, ${rep.totals.messages} msgs).`,
           ...Object.entries(rep.sources).map(

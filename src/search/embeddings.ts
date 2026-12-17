@@ -160,7 +160,12 @@ export async function syncConversationEmbeddings(
     };
   }
 
-  const convs = db.listConversations({ limit: 1000, includeCatalogOnly: false });
+  const convs: ConversationRow[] = [];
+  for (let offset = 0; ; offset += 1000) {
+    const page = db.listConversations({ limit: 1000, offset, includeCatalogOnly: false });
+    convs.push(...page);
+    if (page.length < 1000) break;
+  }
   const existingHashes = db.getEmbeddingHashes(model);
   let embedded = 0;
   let skipped = 0;

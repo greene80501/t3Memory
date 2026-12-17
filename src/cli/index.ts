@@ -99,7 +99,8 @@ USAGE
 
 COMMANDS
   mcp                                  Start stdio MCP server (used by T3 Code / Claude / Codex / Antigravity)
-  sync [--force] [--source <name>]     Sync conversations from Codex, Claude Code, Antigravity, T3 Code, OpenCode + imports
+  sync [--force] [--source <name>] [--no-embed]
+                                       Sync conversations from Codex, Claude Code, Antigravity, T3 Code, OpenCode + imports
   status                               Show indexed stats by source, database path, and configured extra sources
   list [--source <src>] [--workspace <p>] [--when today|yesterday|this-week|7d] [--limit N] [--all]
                                        List recent conversations with summaries
@@ -152,7 +153,7 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   const db = new T3MemoryDatabase();
-  const engine = new T3MemoryEngine(db);
+  const engine = new T3MemoryEngine(db, { backgroundEmbed: false });
 
   try {
     if (cmd === 'sync') {
@@ -166,6 +167,10 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log(
         `Totals: ${rep.totals.withBody} readable conversations (${rep.totals.conversations} total), ${rep.totals.messages} messages, ${rep.totals.memories} memories`,
       );
+      if (!flags['no-embed']) {
+        const emb = await engine.scheduleEmbeddings();
+        if (emb && !emb.error) console.log(`Vectors: embedded ${emb.embedded}, unchanged ${emb.skipped} (${emb.durationMs}ms)`);
+      }
       return;
     }
 

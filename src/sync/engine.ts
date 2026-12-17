@@ -5,15 +5,35 @@ import { syncExtraSource } from '../adapters/extra.js';
 import { syncOpenCodeDb } from '../adapters/opencode.js';
 import { syncT3Code } from '../adapters/t3code.js';
 import type { SearchOptions, T3MemoryDatabase } from '../db/database.js';
-import { embedQuery, syncConversationEmbeddings, type EmbedSyncReport } from '../search/embeddings.js';
+import {
+  embedQuery,
+  getEmbedderStatus,
+  syncConversationEmbeddings,
+  type EmbedSyncReport,
+} from '../search/embeddings.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit, SyncReport } from '../shared/types.js';
 
 export class T3MemoryEngine {
   private lastAutoSyncAt = 0;
   private backgroundSyncScheduled = false;
+  private embedRun: Promise<EmbedSyncReport | null> | null = null;
+  private embedRequested = false;
+  /** Last background embedding report (for status/tests). */
+  public lastAutoEmbed: EmbedSyncReport | null = null;
 
-  constructor(public readonly db: T3MemoryDatabase) {}
+  private readonly backgroundEmbed: boolean;
+
+  /**
+   * @param opts.backgroundEmbed queue embedding passes after auto-syncs (long-lived MCP server: true;
+   *   short-lived CLI commands pass false so they never wait on the ONNX model).
+   */
+  constructor(
+    public readonly db: T3MemoryDatabase,
+    opts?: { backgroundEmbed?: boolean },
+  ) {
+    this.backgroundEmbed = opts?.backgroundEmbed ?? true;
+  }
 
   /**
    * Run incremental sync across all discovered local coding agents + configured extra sources.
@@ -97,6 +117,48 @@ export class T3MemoryEngine {
   }
 
   /**
+   * Queue a non-blocking incremental embedding pass (unchanged chats are skipped by text hash).
+   * Coalesces: at most one run in flight plus one queued follow-up.
+   */
+  public scheduleEmbeddings(): Promise<EmbedSyncReport | null> {
+    if (!loadConfig().autoEmbed || !getEmbedderStatus().available) return Promise.resolve(null);
+    if (this.embedRun) {
+      this.embedRequested = true;
+      return this.embedRun;
+    }
+    this.embedRun = (async () => {
+      let rep: EmbedSyncReport | null = null;
+      do {
+        this.embedRequested = false;
+        try {
+          rep = await syncConversationEmbeddings(this.db);
+          this.lastAutoEmbed = rep;
+        } catch {
+          rep = null;
+        }
+      } while (this.embedRequested);
+      return rep;
+    })().finally(() => {
+      this.embedRun = null;
+    });
+    return this.embedRun;
+  }
+
+  /** Resolves once any in-flight background embedding pass has finished. */
+  public async whenIdle(): Promise<void> {
+    while (this.embedRun) await this.embedRun;
+  }
+
+  /** Queue background embeddings after a sync when new chats arrived (no-op for CLI engines). */
+  public afterSync(rep: SyncReport): void {
+    if (!this.backgroundEmbed) return;
+    const imported = Object.values(rep.sources).reduce((s, r) => s + r.imported, 0);
+    if (imported > 0 || rep.totals.withBody > this.db.getEmbeddingCount()) {
+      void this.scheduleEmbeddings();
+    }
+  }
+
+  /**
    * Hybrid search: automatically adds local ONNX vector cosine similarity into RRF
    * whenever embeddings are populated in the database.
    */
@@ -124,7 +186,7 @@ export class T3MemoryEngine {
     const stats = this.db.getStats();
     if (blocking || stats.withBody === 0) {
       try {
-        this.syncAll({ force: false });
+        this.afterSync(this.syncAll({ force: false }));
       } catch {
         this.lastAutoSyncAt = now;
       }
@@ -136,7 +198,7 @@ export class T3MemoryEngine {
     this.lastAutoSyncAt = now;
     setImmediate(() => {
       try {
-        this.syncAll({ force: false });
+        this.afterSync(this.syncAll({ force: false }));
       } catch {
         // non-fatal
       } finally {
