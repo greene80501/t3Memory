@@ -3,6 +3,7 @@ import { syncClaudeDir } from '../adapters/claude.js';
 import { syncCodexDir, type AdapterSyncResult } from '../adapters/codex.js';
 import { syncExtraSource } from '../adapters/extra.js';
 import { syncOpenCodeDb } from '../adapters/opencode.js';
+import { ADDITIONAL_AGENT_ADAPTERS } from '../adapters/registry.js';
 import { syncT3Code } from '../adapters/t3code.js';
 import type { SearchOptions, T3MemoryDatabase } from '../db/database.js';
 import {
@@ -93,6 +94,15 @@ export class T3MemoryEngine {
         force: opts?.force,
         includeSubagents: cfg.includeSubagents,
       });
+    }
+
+    for (const adapter of ADDITIONAL_AGENT_ADAPTERS) {
+      if (allow && !allow.has(adapter.source)) continue;
+      try {
+        reportSources[adapter.source] = adapter.sync(this.db, { force: opts?.force, includeSubagents: cfg.includeSubagents });
+      } catch (err) {
+        reportSources[adapter.source] = { discovered: 0, imported: 0, skipped: 0, errors: [(err as Error).message] };
+      }
     }
 
     const includeExtras = opts?.includeExtras ?? !allow;

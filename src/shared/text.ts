@@ -296,6 +296,13 @@ export function makeShortId(source: string, externalId: string, disambiguate = f
     t3code: 't3',
     antigravity: 'ag',
     opencode: 'oc',
+    'gemini-cli': 'gm',
+    cursor: 'cu',
+    windsurf: 'ws',
+    cline: 'cl',
+    'roo-code': 'roo',
+    aider: 'ai',
+    continue: 'co',
     chatgpt: 'cg',
     custom: 'doc',
   };

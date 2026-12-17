@@ -18,6 +18,13 @@ const SOURCE_ENUM = z.enum([
   'antigravity',
   't3code',
   'opencode',
+  'gemini-cli',
+  'cursor',
+  'windsurf',
+  'cline',
+  'roo-code',
+  'aider',
+  'continue',
   'chatgpt',
   'custom',
 ]);
