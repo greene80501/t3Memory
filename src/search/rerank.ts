@@ -1,10 +1,12 @@
-import { getEmbedderStatus, getModelsCacheDir } from './embeddings.js';
+import os from 'node:os';
 import type { SearchHit } from '../shared/types.js';
+import { getEmbedderStatus, getModelsCacheDir } from './embeddings.js';
+import { ensureOnnxModelFiles, loadOrtModule } from './onnx-runtime.js';
+import { WordPieceTokenizer } from './tokenizer.js';
 
 /**
- * Optional local cross-encoder re-ranking of the top hybrid results. A cross-encoder reads the
- * query and each candidate together, which separates near-ties that bi-encoder vectors and BM25
- * cannot. Off by default (config `rerank: true` or search({rerank:true}) turns it on).
+ * Optional local cross-encoder re-ranking of the top hybrid results using direct `onnxruntime-node`
+ * and our zero-dependency WordPiece tokenizer. Off by default (`rerank: true` turns it on).
  */
 export const DEFAULT_RERANK_MODEL = 'Xenova/ms-marco-MiniLM-L-6-v2';
 
@@ -18,18 +20,35 @@ async function loadScorer(model: string): Promise<Scorer | null> {
   if (cached) return cached;
   if (failed || !getEmbedderStatus().available) return null;
   loading ??= (async () => {
-    const t = await import('@huggingface/transformers');
-    t.env.cacheDir = getModelsCacheDir();
-    const tokenizer = await t.AutoTokenizer.from_pretrained(model);
-    const net = await t.AutoModelForSequenceClassification.from_pretrained(model, { dtype: 'q8' });
+    const ort = await loadOrtModule();
+    const { tokenizerPath, modelPath } = await ensureOnnxModelFiles(model, getModelsCacheDir());
+    const tokenizer = WordPieceTokenizer.fromFile(tokenizerPath);
+    const threads = Math.min(2, Math.max(1, os.cpus().length));
+    const session = await ort.InferenceSession.create(modelPath, {
+      executionProviders: ['cpu'],
+      intraOpNumThreads: threads,
+      interOpNumThreads: 1,
+      graphOptimizationLevel: 'all',
+      logSeverityLevel: 3,
+    });
+    const needsTypeIds = session.inputNames.includes('token_type_ids');
+    const outputName = session.outputNames[0] ?? 'logits';
+
     const scorer: Scorer = async (query, docs) => {
-      const inputs = tokenizer(new Array(docs.length).fill(query), {
-        text_pair: docs,
-        padding: true,
-        truncation: true,
-      });
-      const { logits } = (await net(inputs)) as { logits: { data: Float32Array } };
-      return Array.from(logits.data);
+      const batch = tokenizer.encodePairs(
+        docs.map((d) => [query, d] as [string, string]),
+        512,
+      );
+      const feeds: Record<string, unknown> = {
+        input_ids: new ort.Tensor('int64', batch.inputIds, [batch.batchSize, batch.seqLen]),
+        attention_mask: new ort.Tensor('int64', batch.attentionMask, [batch.batchSize, batch.seqLen]),
+      };
+      if (needsTypeIds) {
+        feeds.token_type_ids = new ort.Tensor('int64', batch.tokenTypeIds, [batch.batchSize, batch.seqLen]);
+      }
+      const res = await session.run(feeds);
+      const logits = res[outputName].data as Float32Array;
+      return Array.from(logits);
     };
     cached = scorer;
     return scorer;

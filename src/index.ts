@@ -14,6 +14,7 @@ export { syncT3Code } from './adapters/t3code.js';
 export { syncOpenCodeDb } from './adapters/opencode.js';
 export { syncChatGptExport, syncExtraSource, syncMarkdownDir } from './adapters/extra.js';
 export * from './search/embeddings.js';
+export * from './search/tokenizer.js';
 export * from './search/ranking.js';
 export * from './shared/redact.js';
 export * from './shared/types.js';

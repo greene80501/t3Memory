@@ -6,9 +6,10 @@ import type { T3MemoryDatabase } from '../db/database.js';
 import { getDataDir, loadConfig } from '../shared/config.js';
 import { truncate } from '../shared/text.js';
 import type { ConversationRow } from '../shared/types.js';
+import { ensureOnnxModelFiles, loadOrtModule, meanPoolAndNormalize, ORT_MODULE } from './onnx-runtime.js';
+import { WordPieceTokenizer } from './tokenizer.js';
 
 export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-en-v1.5';
-const TRANSFORMERS_MODULE = '@huggingface/transformers';
 const BGE_QUERY_PREFIX = 'Represent this sentence for searching relevant passages: ';
 
 type FeatureExtractor = ((
@@ -89,11 +90,11 @@ export function getEmbedderStatus(): EmbedderStatus {
   }
   if (loadFailedReason) return { available: false, reason: loadFailedReason };
   try {
-    import.meta.resolve(TRANSFORMERS_MODULE);
+    import.meta.resolve(ORT_MODULE);
   } catch {
     return {
       available: false,
-      reason: `optional package ${TRANSFORMERS_MODULE} is not installed (run: npm install ${TRANSFORMERS_MODULE})`,
+      reason: `optional package ${ORT_MODULE} is not installed (run: npm install ${ORT_MODULE})`,
     };
   }
   return { available: true, reason: null };
@@ -113,26 +114,45 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
 
   if (!loadingPromise) {
     loadingPromise = (async () => {
-      let transformers: typeof import('@huggingface/transformers');
-      try {
-        transformers = await import(TRANSFORMERS_MODULE);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
-        throw new Error(
-          `optional package ${TRANSFORMERS_MODULE} is not installed (run: npm install ${TRANSFORMERS_MODULE})`,
-        );
-      }
-      transformers.env.cacheDir = getModelsCacheDir();
-      // Cap ONNX thread pool so inference doesn't peg all CPU cores or starve MCP RPCs.
+      const ort = await loadOrtModule();
+      const { tokenizerPath, modelPath } = await ensureOnnxModelFiles(modelName, getModelsCacheDir());
+      const tokenizer = WordPieceTokenizer.fromFile(tokenizerPath);
       const threads = Math.min(2, Math.max(1, os.cpus().length));
-      // Keep stdout 100% clean for MCP JSON-RPC!
-      const ext = (await transformers.pipeline('feature-extraction', modelName, {
-        dtype: 'q8',
-        session_options: {
-          intraOpNumThreads: threads,
-          interOpNumThreads: 1,
+      const session = await ort.InferenceSession.create(modelPath, {
+        executionProviders: ['cpu'],
+        intraOpNumThreads: threads,
+        interOpNumThreads: 1,
+        graphOptimizationLevel: 'all',
+        logSeverityLevel: 3,
+      });
+
+      const needsTypeIds = session.inputNames.includes('token_type_ids');
+      const outputName = session.outputNames[0] ?? 'last_hidden_state';
+
+      const ext: FeatureExtractor = Object.assign(
+        async (input: string | string[]) => {
+          const text = Array.isArray(input) ? input[0] ?? '' : input;
+          const batch = tokenizer.encodeSingle(text, 512);
+          const feeds: Record<string, unknown> = {
+            input_ids: new ort.Tensor('int64', batch.inputIds, [1, batch.seqLen]),
+            attention_mask: new ort.Tensor('int64', batch.attentionMask, [1, batch.seqLen]),
+          };
+          if (needsTypeIds) {
+            feeds.token_type_ids = new ort.Tensor('int64', batch.tokenTypeIds, [1, batch.seqLen]);
+          }
+          const res = await session.run(feeds);
+          const tensor = res[outputName];
+          const hidden = tensor.data as Float32Array;
+          const dim = Number(tensor.dims[tensor.dims.length - 1] ?? 384);
+          const vec = meanPoolAndNormalize(hidden, batch.attentionMask, batch.seqLen, dim);
+          return { data: vec, dims: [1, dim] };
         },
-      } as Record<string, unknown>)) as unknown as FeatureExtractor;
+        {
+          dispose: async () => {
+            await session.release();
+          },
+        },
+      );
       cachedExtractor = ext;
       touchIdleTimer();
       return ext;

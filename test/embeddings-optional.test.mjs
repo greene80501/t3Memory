@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { describeEmbedderStatus, getEmbedderStatus, T3MemoryDatabase, T3MemoryEngine } from '../dist/lib.mjs';
+import {
+  WordPieceTokenizer,
+  describeEmbedderStatus,
+  getEmbedderStatus,
+  T3MemoryDatabase,
+  T3MemoryEngine,
+} from '../dist/lib.mjs';
 import { cleanupTempDir, hermeticEnv, makeConv, makeTempDir, runCli, startMcp } from './helpers.mjs';
 
 test('embedder status reports disabled flag without loading the ONNX runtime', () => {
@@ -51,4 +57,38 @@ test('search, embed, and status keep working when semantic search is off', async
     else process.env.T3MEMORY_DISABLE_EMBEDDINGS = prev;
     cleanupTempDir(tmp);
   }
+});
+
+test('WordPieceTokenizer encodes single texts and query/doc pairs with subwords and truncation', () => {
+  const tok = new WordPieceTokenizer({
+    normalizer: { lowercase: true, strip_accents: true },
+    model: {
+      unk_token: '[UNK]',
+      continuing_subword_prefix: '##',
+      vocab: {
+        '[PAD]': 0,
+        '[UNK]': 100,
+        '[CLS]': 101,
+        '[SEP]': 102,
+        cafe: 200,
+        play: 201,
+        '##ing': 202,
+        '!': 203,
+        rust: 204,
+      },
+    },
+  });
+  const single = tok.encodeSingle('Café playing!');
+  assert.deepEqual(Array.from(single.inputIds), [101n, 200n, 201n, 202n, 203n, 102n]);
+  assert.deepEqual(Array.from(single.attentionMask), [1n, 1n, 1n, 1n, 1n, 1n]);
+
+  const pairs = tok.encodePairs([
+    ['rust', 'playing'],
+    ['cafe', 'rust!'],
+  ]);
+  assert.equal(pairs.batchSize, 2);
+  assert.equal(pairs.seqLen, 6);
+  // First pair: [CLS] rust [SEP] play ##ing [SEP] -> token_type_ids = [0, 0, 0, 1, 1, 1]
+  assert.deepEqual(Array.from(pairs.inputIds.slice(0, 6)), [101n, 204n, 102n, 201n, 202n, 102n]);
+  assert.deepEqual(Array.from(pairs.tokenTypeIds.slice(0, 6)), [0n, 0n, 0n, 1n, 1n, 1n]);
 });
