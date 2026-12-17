@@ -29,7 +29,7 @@ import {
 } from '../shared/vault.js';
 import { isT3MemoryInternalPrompt } from '../shared/internal.js';
 import { REDACTOR_VERSION, redactSecrets } from '../shared/redact.js';
-import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
+import { firstMeaningfulSentence, formatIsoDate, makeShortId, trimOversizedMessage, truncate } from '../shared/text.js';
 import type {
   AgentSource,
   ConversationRow,
@@ -1136,19 +1136,21 @@ export class T3MemoryDatabase {
 
     let count = 0;
     const now = Date.now();
+    const maxMsgChars = loadConfig().maxStoredMessageChars;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const conv of convs) {
         const ws = normalizeWorkspacePath(conv.workspace);
         const shortId = this.uniqueShortId(conv.id, conv.source, conv.externalId);
         const turnCount = conv.messages.filter((m) => m.role === 'user').length;
-        const charCount = conv.messages.reduce((sum, m) => sum + m.content.length, 0);
+        const storedContents = conv.messages.map((m) => trimOversizedMessage(m.content, maxMsgChars));
+        const charCount = storedContents.reduce((sum, s) => sum + s.length, 0);
 
         const previewChunks: string[] = [];
         let previewLen = 0;
-        for (const msg of conv.messages) {
-          if (msg.content.trim().length > 0 && previewLen < 2400) {
-            const slice = msg.content.slice(0, 500);
+        for (const content of storedContents) {
+          if (content.trim().length > 0 && previewLen < 2400) {
+            const slice = content.slice(0, 500);
             previewChunks.push(slice);
             previewLen += slice.length;
           }
@@ -1199,21 +1201,23 @@ export class T3MemoryDatabase {
 
         // Only index canonical (non-mirror, non-subagent) messages into messages_fts
         const shouldIndexMsgs = !conv.isSubagent && !conv.mirrorOf;
-        for (const msg of conv.messages) {
-          const hasText = msg.content.trim().length > 0;
+        for (let mi = 0; mi < conv.messages.length; mi++) {
+          const msg = conv.messages[mi];
+          const content = storedContents[mi];
+          const hasText = content.trim().length > 0;
           const willIndex = shouldIndexMsgs && hasText ? 1 : 0;
           const info = insMsg.run(
             conv.id,
             msg.ordinal,
             msg.role,
-            msg.content,
+            content,
             msg.toolSummary ?? null,
             msg.model ?? null,
             willIndex,
             Math.round(msg.createdAt),
           );
           if (willIndex === 1) {
-            insMsgFts.run(Number(info.lastInsertRowid), msg.content);
+            insMsgFts.run(Number(info.lastInsertRowid), content);
           }
         }
 
@@ -2438,6 +2442,79 @@ export class T3MemoryDatabase {
       )
       .all(limit) as Array<{ workspace: string; n: number; latest: number }>;
     return rows.map((r) => ({ workspace: String(r.workspace), count: Number(r.n), latestAt: Number(r.latest) }));
+  }
+
+  /** Inspect SQLite freelist (reclaimable pages via VACUUM). */
+  public getFreelistBytes(): number {
+    const fl = this.db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined;
+    const ps = this.db.prepare('PRAGMA page_size').get() as { page_size?: number } | undefined;
+    return Number(fl?.freelist_count ?? 0) * Number(ps?.page_size ?? 4096);
+  }
+
+  /** Count stored messages exceeding `maxChars` and total excess characters. */
+  public getOversizedMessageStats(maxChars = loadConfig().maxStoredMessageChars): {
+    count: number;
+    excessChars: number;
+  } {
+    if (!maxChars || maxChars <= 0) return { count: 0, excessChars: 0 };
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(content) - ?), 0) AS excess FROM messages WHERE LENGTH(content) > ?')
+      .get(maxChars, maxChars) as { cnt?: number; excess?: number } | undefined;
+    return { count: Number(row?.cnt ?? 0), excessChars: Number(row?.excess ?? 0) };
+  }
+
+  /**
+   * Retroactively trim already-stored messages longer than `maxChars`, keeping external-content
+   * FTS5 (`messages_fts`) and `conversations.char_count` synchronized.
+   */
+  public trimStoredMessages(maxChars = loadConfig().maxStoredMessageChars): {
+    trimmedMessages: number;
+    charsSaved: number;
+  } {
+    if (!maxChars || maxChars <= 0) return { trimmedMessages: 0, charsSaved: 0 };
+    const rows = this.db
+      .prepare('SELECT id, conversation_id, content, is_fts_indexed FROM messages WHERE LENGTH(content) > ?')
+      .all(maxChars) as Array<{ id: number; conversation_id: string; content: string; is_fts_indexed: number }>;
+    if (rows.length === 0) return { trimmedMessages: 0, charsSaved: 0 };
+
+    let trimmedMessages = 0;
+    let charsSaved = 0;
+    const touchedConvs = new Set<string>();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delMsgFts = this.db.prepare("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)");
+      const insMsgFts = this.db.prepare('INSERT INTO messages_fts(rowid, content) VALUES(?, ?)');
+      const updMsg = this.db.prepare('UPDATE messages SET content = ? WHERE id = ?');
+      const updConvChars = this.db.prepare(
+        'UPDATE conversations SET char_count = COALESCE((SELECT SUM(LENGTH(content)) FROM messages WHERE conversation_id = ?), 0) WHERE id = ?',
+      );
+
+      for (const r of rows) {
+        const next = trimOversizedMessage(r.content, maxChars);
+        if (next === r.content) continue;
+        if (r.is_fts_indexed === 1 && r.content.trim()) {
+          delMsgFts.run(r.id, r.content);
+        }
+        updMsg.run(next, r.id);
+        if (r.is_fts_indexed === 1 && next.trim()) {
+          insMsgFts.run(r.id, next);
+        }
+        charsSaved += Math.max(0, r.content.length - next.length);
+        trimmedMessages++;
+        touchedConvs.add(r.conversation_id);
+      }
+
+      for (const cid of touchedConvs) {
+        updConvChars.run(cid, cid);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { trimmedMessages, charsSaved };
   }
 
   public getStats(): {

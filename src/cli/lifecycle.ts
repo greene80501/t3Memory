@@ -4,7 +4,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { appDataDir } from '../adapters/common.js';
 import { T3MemoryDatabase } from '../db/database.js';
-import { describeEmbedderStatus } from '../search/embeddings.js';
+import { DEFAULT_EMBED_MODEL, describeEmbedderStatus, getModelsCacheDir } from '../search/embeddings.js';
+import { DEFAULT_RERANK_MODEL } from '../search/rerank.js';
 import {
   APP_VERSION,
   getConfigPath,
@@ -260,5 +261,182 @@ export function runUninstall(opts: {
     lines.push(`  [kept]    data directory ${dataDir} (pass --purge to delete stored index and memories)`);
   }
   lines.push('t3Memory uninstall complete. Remember to remove the "t3memory" entry from your MCP client config if added.');
+  return lines.join('\n');
+}
+
+function dirSizeBytes(dirPath: string): { bytes: number; files: number } {
+  if (!fs.existsSync(dirPath)) return { bytes: 0, files: 0 };
+  let bytes = 0;
+  let files = 0;
+  const walk = (cur: string) => {
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) {
+        try {
+          bytes += fs.statSync(full).size;
+          files++;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+  walk(dirPath);
+  return { bytes, files };
+}
+
+function fileSizeOrZero(p: string): number {
+  try {
+    return fs.existsSync(p) ? fs.statSync(p).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export interface CleanupOptions {
+  apply?: boolean;
+  pruneBackups?: boolean;
+  pruneUnusedModels?: boolean;
+  trimMessages?: boolean;
+  vacuum?: boolean;
+}
+
+export interface CleanupReport {
+  applied: boolean;
+  dataDir: string;
+  backups: { bytes: number; files: number; removed: boolean };
+  unusedModels: Array<{ model: string; path: string; bytes: number; removed: boolean }>;
+  oversizedMessages: { count: number; excessChars: number; maxChars: number; trimmed: number; charsSaved: number };
+  database: { beforeBytes: number; afterBytes: number; freelistBeforeBytes: number; vacuumed: boolean };
+  reclaimedBytes: number;
+}
+
+/**
+ * Inspect (or reclaim, with `apply: true` or explicit prune flags) disk bloat inside `~/.t3memory`:
+ * stale backup snapshots, unused cached ONNX models (e.g. reranker when `rerank: false`),
+ * oversized stored messages, and SQLite freelist/WAL pages.
+ */
+export function runCleanup(opts?: CleanupOptions): CleanupReport {
+  const dataDir = getDataDir();
+  const cfg = loadConfig();
+  const doBackups = Boolean(opts?.apply || opts?.pruneBackups);
+  const doModels = Boolean(opts?.apply || opts?.pruneUnusedModels);
+  const doTrim = Boolean(opts?.apply || opts?.trimMessages);
+  const doVacuum = Boolean(opts?.apply || opts?.vacuum || doTrim);
+  const applied = doBackups || doModels || doTrim || doVacuum;
+
+  let reclaimedBytes = 0;
+
+  // 1. Backups directory
+  const backupsDir = path.join(dataDir, 'backups');
+  const backupStats = dirSizeBytes(backupsDir);
+  let backupsRemoved = false;
+  if (doBackups && backupStats.files > 0) {
+    fs.rmSync(backupsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    reclaimedBytes += backupStats.bytes;
+    backupsRemoved = true;
+  }
+
+  // 2. Unused ONNX models (keep DEFAULT_EMBED_MODEL; prune DEFAULT_RERANK_MODEL when rerank === false)
+  const unusedModels: CleanupReport['unusedModels'] = [];
+  const modelsDir = getModelsCacheDir();
+  if (!cfg.rerank) {
+    const rerankDir = path.join(modelsDir, ...DEFAULT_RERANK_MODEL.split('/'));
+    if (fs.existsSync(rerankDir)) {
+      const st = dirSizeBytes(rerankDir);
+      let removed = false;
+      if (doModels) {
+        fs.rmSync(rerankDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        reclaimedBytes += st.bytes;
+        removed = true;
+      }
+      unusedModels.push({ model: DEFAULT_RERANK_MODEL, path: rerankDir, bytes: st.bytes, removed });
+    }
+  }
+
+  // 3. Database oversized messages & VACUUM
+  const dbPath = getDbPath();
+  const dbBytesOf = () =>
+    fileSizeOrZero(dbPath) + fileSizeOrZero(`${dbPath}-wal`) + fileSizeOrZero(`${dbPath}-shm`);
+  const beforeBytes = dbBytesOf();
+  let afterBytes = beforeBytes;
+  let freelistBeforeBytes = 0;
+  let oversized = { count: 0, excessChars: 0 };
+  let trimmed = 0;
+  let charsSaved = 0;
+  let vacuumed = false;
+
+  if (fs.existsSync(dbPath) && !isVaultEncrypted(dbPath)) {
+    const db = new T3MemoryDatabase(dbPath);
+    try {
+      freelistBeforeBytes = db.getFreelistBytes();
+      oversized = db.getOversizedMessageStats(cfg.maxStoredMessageChars);
+      if (doTrim && oversized.count > 0) {
+        const res = db.trimStoredMessages(cfg.maxStoredMessageChars);
+        trimmed = res.trimmedMessages;
+        charsSaved = res.charsSaved;
+      }
+      if (doVacuum) {
+        db.optimizeIndex(true);
+        vacuumed = true;
+      }
+    } finally {
+      db.close();
+    }
+    afterBytes = dbBytesOf();
+    reclaimedBytes += Math.max(0, beforeBytes - afterBytes);
+  }
+
+  return {
+    applied,
+    dataDir,
+    backups: { ...backupStats, removed: backupsRemoved },
+    unusedModels,
+    oversizedMessages: {
+      count: oversized.count,
+      excessChars: oversized.excessChars,
+      maxChars: cfg.maxStoredMessageChars,
+      trimmed,
+      charsSaved,
+    },
+    database: { beforeBytes, afterBytes, freelistBeforeBytes, vacuumed },
+    reclaimedBytes,
+  };
+}
+
+function fmtMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatCleanupReport(rep: CleanupReport): string {
+  const mode = rep.applied ? 'APPLIED' : 'DRY-RUN (pass --apply to reclaim)';
+  const lines = [
+    `t3Memory cleanup — ${mode}`,
+    `Data dir: ${rep.dataDir}`,
+    '',
+    `  backups/:           ${fmtMb(rep.backups.bytes)} (${rep.backups.files} file(s))${rep.backups.removed ? ' -> REMOVED' : ''}`,
+    `  unused models:      ${
+      rep.unusedModels.length === 0
+        ? 'none'
+        : rep.unusedModels.map((m) => `${m.model} (${fmtMb(m.bytes)})${m.removed ? ' -> REMOVED' : ''}`).join(', ')
+    }`,
+    `  oversized messages: ${rep.oversizedMessages.count} msg(s) > ${rep.oversizedMessages.maxChars} chars (~${fmtMb(rep.oversizedMessages.excessChars)} excess)${
+      rep.oversizedMessages.trimmed > 0 ? ` -> trimmed ${rep.oversizedMessages.trimmed} (${fmtMb(rep.oversizedMessages.charsSaved)} saved)` : ''
+    }`,
+    `  database:           ${fmtMb(rep.database.beforeBytes)}${
+      rep.database.vacuumed ? ` -> ${fmtMb(rep.database.afterBytes)} (VACUUM + FTS optimize)` : ` (freelist ${fmtMb(rep.database.freelistBeforeBytes)})`
+    }`,
+  ];
+  if (rep.applied) {
+    lines.push('', `Total disk reclaimed: ${fmtMb(rep.reclaimedBytes)}`);
+  } else {
+    const potential =
+      rep.backups.bytes +
+      rep.unusedModels.reduce((s, m) => s + m.bytes, 0) +
+      rep.database.freelistBeforeBytes +
+      rep.oversizedMessages.excessChars;
+    lines.push('', `Estimated reclaimable: ~${fmtMb(potential)} — run "t3memory cleanup --apply" to reclaim.`);
+  }
   return lines.join('\n');
 }

@@ -47,6 +47,7 @@ export function loadConfig(): T3MemoryConfig {
     alwaysVectorSearch: false,
     embedderIdleUnloadMs: 300_000,
     autoMaintainHours: 24,
+    maxStoredMessageChars: 32_000,
   };
   const cfgPath = getConfigPath();
   if (!fs.existsSync(cfgPath)) return defaults;
@@ -79,6 +80,10 @@ export function loadConfig(): T3MemoryConfig {
         typeof parsed.autoMaintainHours === 'number' && parsed.autoMaintainHours >= 0
           ? parsed.autoMaintainHours
           : defaults.autoMaintainHours,
+      maxStoredMessageChars:
+        typeof parsed.maxStoredMessageChars === 'number' && parsed.maxStoredMessageChars >= 0
+          ? Math.round(parsed.maxStoredMessageChars)
+          : defaults.maxStoredMessageChars,
       autoEmbed: parsed.autoEmbed === undefined ? defaults.autoEmbed : Boolean(parsed.autoEmbed),
     };
   } catch {

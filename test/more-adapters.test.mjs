@@ -179,13 +179,6 @@ test('Cursor adapter reads global cursorDiskKV and workspace ItemTable SQLite st
   }
 });
 
-test('normalizeWorkspacePath handles Windows and POSIX file:/// URIs identically on all platforms', () => {
-  assert.equal(normalizeWorkspacePath('file:///C:/Repos/payments'), 'C:/Repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///c:/repos/payments/'), 'C:/repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///Users/alice/app'), '/Users/alice/app');
-  assert.equal(normalizeWorkspacePath('file:///home/dev/project/'), '/home/dev/project');
-});
-
 test('Cline and Roo Code adapters strip envelope tags and import task history', () => {
   const tmp = makeTempDir();
   try {
@@ -241,13 +234,6 @@ test('Cline and Roo Code adapters strip envelope tags and import task history', 
   } finally {
     cleanupTempDir(tmp);
   }
-});
-
-test('normalizeWorkspacePath handles Windows and POSIX file:/// URIs identically on all platforms', () => {
-  assert.equal(normalizeWorkspacePath('file:///C:/Repos/payments'), 'C:/Repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///c:/repos/payments/'), 'C:/repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///Users/alice/app'), '/Users/alice/app');
-  assert.equal(normalizeWorkspacePath('file:///home/dev/project/'), '/home/dev/project');
 });
 
 test('Windsurf, Aider, and Continue adapters parse their native formats cleanly', () => {
@@ -323,11 +309,4 @@ test('Windsurf, Aider, and Continue adapters parse their native formats cleanly'
   } finally {
     cleanupTempDir(tmp);
   }
-});
-
-test('normalizeWorkspacePath handles Windows and POSIX file:/// URIs identically on all platforms', () => {
-  assert.equal(normalizeWorkspacePath('file:///C:/Repos/payments'), 'C:/Repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///c:/repos/payments/'), 'C:/repos/payments');
-  assert.equal(normalizeWorkspacePath('file:///Users/alice/app'), '/Users/alice/app');
-  assert.equal(normalizeWorkspacePath('file:///home/dev/project/'), '/home/dev/project');
 });

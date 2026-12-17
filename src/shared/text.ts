@@ -406,6 +406,22 @@ export function truncate(text: string, maxLen: number): string {
   return text.slice(0, maxLen - 1).trimEnd() + '…';
 }
 
+/**
+ * Trim giant single messages (e.g. pasted build logs or minified bundles) while preserving
+ * both the beginning (intent/context) and end (final error/outcome).
+ */
+export function trimOversizedMessage(text: string, maxChars: number): string {
+  if (!maxChars || maxChars <= 0 || text.length <= maxChars) return text;
+  if (maxChars < 80) return truncate(text, maxChars);
+  const headLen = Math.floor(maxChars * 0.65);
+  const approxMarkerLen = 36;
+  const tailLen = Math.max(0, maxChars - headLen - approxMarkerLen);
+  const trimmedCount = Math.max(1, text.length - headLen - tailLen);
+  const marker = `\n…[trimmed ${trimmedCount} chars]…\n`;
+  const availTail = Math.max(0, maxChars - headLen - marker.length);
+  return availTail > 0 ? text.slice(0, headLen) + marker + text.slice(text.length - availTail) : text.slice(0, maxChars);
+}
+
 export function parseTimestampMs(val: unknown): number {
   if (typeof val === 'number' && Number.isFinite(val)) {
     if (val > 1e12) return Math.round(val);

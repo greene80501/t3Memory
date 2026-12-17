@@ -153,6 +153,8 @@ export interface T3MemoryConfig {
   embedderIdleUnloadMs: number;
   /** Hours between automatic memory maintenance passes in the MCP server (default 24, 0 = off). */
   autoMaintainHours: number;
+  /** Maximum characters stored per message in SQLite/FTS5 (default 32000; 0 = unlimited). */
+  maxStoredMessageChars: number;
 }
 
 export interface SyncReport {

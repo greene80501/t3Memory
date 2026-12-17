@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { formatDoctorReport, runDoctor, runInit, runUninstall } from './lifecycle.js';
+import { formatCleanupReport, formatDoctorReport, runCleanup, runDoctor, runInit, runUninstall } from './lifecycle.js';
 import { T3MemoryDatabase } from '../db/database.js';
 import { describeEmbedderStatus } from '../search/embeddings.js';
 import { readEmbedDaemonInfo, startEmbedDaemon, stopRunningEmbedDaemon } from '../search/embed-daemon.js';
@@ -138,6 +138,8 @@ COMMANDS
   encrypt [--key-file <path>]          Encrypt memory.sqlite at rest (AES-256-GCM; uses T3MEMORY_KEY / T3MEMORY_KEY_FILE)
   decrypt [--key-file <path>]          Decrypt memory.sqlite.enc back to plaintext SQLite
   rescrub                              Re-run secret redaction over already-stored messages, conversations, and memories
+  cleanup [--apply] [--prune-backups] [--prune-unused-models] [--trim-messages] [--vacuum] [--json]
+                                       Inspect or reclaim disk space (backups, unused models, oversized messages, VACUUM)
   maintain                             Retire duplicate memories and refresh auto-dream memories (runs daily in the MCP server)
   memory-history <key>                 Show a memory's current and past versions
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
@@ -273,6 +275,22 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log(formatDoctorReport(rep));
     }
     if (!rep.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'cleanup') {
+    const rep = runCleanup({
+      apply: Boolean(flags.apply),
+      pruneBackups: Boolean(flags['prune-backups']),
+      pruneUnusedModels: Boolean(flags['prune-unused-models']),
+      trimMessages: Boolean(flags['trim-messages']),
+      vacuum: Boolean(flags.vacuum),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(rep, null, 2));
+    } else {
+      console.log(formatCleanupReport(rep));
+    }
     return;
   }
 
