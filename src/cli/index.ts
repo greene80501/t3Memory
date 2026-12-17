@@ -13,6 +13,7 @@ import {
   loadConfig,
   saveConfig,
 } from '../shared/config.js';
+import { installGlobalRules } from '../shared/rules.js';
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
 import type { AgentSource, ExtraImportSource, MemoryNote, RemoteHost } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
@@ -20,23 +21,6 @@ import { ALL_REMOTE_AGENTS, pullRemoteHost, type RemoteAgent } from '../sync/rem
 import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
-
-const RULE_START = '<!-- t3memory:start -->';
-const RULE_END = '<!-- t3memory:end -->';
-
-const GLOBAL_RULE_BLOCK = `${RULE_START}
-## Cross-Agent History & Memory (t3Memory)
-
-You have the \`t3memory\` MCP server with unified, auto-synced access to the user's previous conversations across **Codex, Claude Code, Antigravity, T3 Code, OpenCode**, and imported chat archives, plus persistent cross-agent memory.
-
-- When you start working in a repo, call \`context({ workspace: <cwd> })\` once to load what was decided there before.
-- Whenever the user references prior chats, past projects, machine setups, preferences, or "what we did before", call \`t3memory\` proactively instead of guessing or asking them to repeat context.
-- Fast lookup pattern (1–2 calls):
-  1. \`search({ query, boostWorkspace })\` or \`list({ source?, workspace?, limit? })\` to scan titles, summaries, and highlighted snippets.
-  2. \`read({ id, turnLimit, fromEnd, maxCharsPerMessage })\` to pull clean dialogue from the best match.
-  3. \`context({ workspace, topic })\` for a one-shot project/topic briefing (saved memories + past threads).
-  4. \`memory({ action: "save", ... })\` when you discover durable preferences, architecture decisions, or machine setups worth remembering across agents.
-${RULE_END}`;
 
 function parseFlags(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
   const positionals: string[] = [];
@@ -62,36 +46,6 @@ function parseFlags(argv: string[]): { positionals: string[]; flags: Record<stri
     }
   }
   return { positionals, flags };
-}
-
-function upsertMarkedBlock(filePath: string, block: string, remove = false): 'updated' | 'removed' | 'unchanged' {
-  const exists = fs.existsSync(filePath);
-  const current = exists ? fs.readFileSync(filePath, 'utf8') : '';
-  const startIdx = current.indexOf(RULE_START);
-  const endIdx = current.indexOf(RULE_END);
-
-  if (remove) {
-    if (startIdx === -1 || endIdx === -1) return 'unchanged';
-    const next = (current.slice(0, startIdx).trimEnd() + '\n\n' + current.slice(endIdx + RULE_END.length).trimStart()).trim();
-    if (!next) {
-      fs.unlinkSync(filePath);
-    } else {
-      fs.writeFileSync(filePath, next + '\n', 'utf8');
-    }
-    return 'removed';
-  }
-
-  let next: string;
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    next = current.slice(0, startIdx) + block + current.slice(endIdx + RULE_END.length);
-  } else {
-    next = current.trim() ? `${current.trimEnd()}\n\n${block}\n` : `${block}\n`;
-  }
-
-  if (next === current) return 'unchanged';
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, next, 'utf8');
-  return 'updated';
 }
 
 const HOOK_MARKER = ' brief --hook';
@@ -222,16 +176,9 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   if (cmd === 'setup-rules') {
-    const home = getHomeDir();
-    const remove = Boolean(flags.remove);
-    const targets = [
-      path.join(home, '.claude', 'CLAUDE.md'),
-      path.join(home, '.codex', 'AGENTS.md'),
-      path.join(home, '.gemini', 'config', 'GEMINI.md'),
-    ];
-    for (const t of targets) {
-      const status = upsertMarkedBlock(t, GLOBAL_RULE_BLOCK, remove);
-      console.log(`  [${status}] ${t}`);
+    const results = installGlobalRules(Boolean(flags.remove));
+    for (const r of results) {
+      console.log(`  [${r.status}] (${r.agent}) ${r.filePath}`);
     }
     return;
   }
