@@ -34,7 +34,7 @@ flowchart LR
   subgraph Store["~/.t3memory/ (Optional AES-256-GCM Vault)"]
     DB["SQLite WAL\nconversations · messages · memories\nconversation_files · memory_history"]
     FTS["External-Content FTS5\n(Porter + prefix='2 3')"]
-    VEC["Conv + Chunk Vectors\n(384-dim Float32)"]
+    VEC["Conv + Chunk Vectors\n(384-dim Int8 Quantized)"]
     MD["MEMORY.md Mirror"]
   end
 
@@ -71,11 +71,11 @@ flowchart LR
 
 ## Quick Start & Install
 
-Requires **Node.js >= 22.15.0** (uses built-in `node:sqlite` and `zlib.zstdDecompressSync`). `@huggingface/transformers` is an optional dependency — if absent or offline, lexical FTS5 + fuzzy + concept search keeps working cleanly.
+Requires **Node.js >= 22.15.0** (uses built-in `node:sqlite` and `zlib.zstdDecompressSync`). `onnxruntime-node` is an optional dependency — if absent or offline, lexical FTS5 + fuzzy + concept search keeps working cleanly.
 
 ```bash
 # 1. Install globally directly from GitHub Releases (pre-built, no npmjs account or build step needed)
-npm install -g https://github.com/greene80501/t3Memory/releases/download/v0.3.0/t3memory-0.3.0.tgz
+npm install -g https://github.com/greene80501/t3Memory/releases/download/v0.4.0/t3memory-0.4.0.tgz
 
 # 2. One-command onboarding: detect agents, sync, embed, install rules/hooks, print MCP configs
 t3memory init
@@ -126,9 +126,12 @@ t3memory ui                          # http://127.0.0.1:3737
 t3memory export --format md --out ./archive --include-memories
 t3memory stats --when 30d
 
-# Privacy & lifecycle
+# Privacy, maintenance & lifecycle
 t3memory exclude add "~/work/client-x/**"
 t3memory forget c:a1b2c3d4           # deletes from DB & FTS + tombstones against re-import
+t3memory rescrub                     # re-run secret redaction across existing SQLite + FTS5 rows
+t3memory cleanup                     # dry-run disk bloat check (pass --apply to reclaim)
+t3memory embed-daemon status         # inspect/stop shared local ONNX embedding daemon
 t3memory encrypt --key-file ~/.t3memory.key
 t3memory doctor --json
 t3memory uninstall                   # removes rules & hooks (--purge also deletes ~/.t3memory)
@@ -148,8 +151,10 @@ Synthetic CI benchmark (`npm run bench`, 10-thread corpus including a 500-messag
 
 | Mode | Recall@1 | Recall@3 | MRR | P50 Latency | Max Default MCP Payload |
 |---|---:|---:|---:|---:|---:|
-| Lexical (FTS5 + fuzzy + concepts) | 100.0% | 100.0% | 1.000 | ~1.2 ms | < 4.0 KB |
-| Hybrid (+ local ONNX `bge-small-en-v1.5` + chunks) | 100.0% | 100.0% | 1.000 | ~8.6 ms | < 4.0 KB |
+| Lexical (FTS5 + fuzzy + concepts) | 100.0% | 100.0% | 1.000 | ~1.0 ms | < 4.0 KB |
+| Hybrid (confidence-gated + Int8 ONNX `bge-small-en-v1.5` + chunks) | 100.0% | 100.0% | 1.000 | ~1.3 ms | < 4.0 KB |
+
+- Cold MCP init: ~210 ms | `tools/list` schema footprint: ~757 tokens | `resources/list`: ~95 tokens.
 
 - `npm run bench -- --assert` enforces Recall@1, FTS5 integrity, and <4.5 KB inline MCP payload budgets in CI.
 - `npm run bench:real` runs a **private** benchmark against your own indexed history using `~/.t3memory/bench/queries.json` (never committed) and tracks Recall@1/@3 and MRR deltas in `~/.t3memory/bench/history.jsonl`.
@@ -159,6 +164,8 @@ Synthetic CI benchmark (`npm run bench`, 10-thread corpus including a 500-messag
 - `T3MEMORY_HOME` — Override data directory (default: `~/.t3memory`)
 - `T3MEMORY_MODELS_DIR` — Override local ONNX model cache directory (default: `<T3MEMORY_HOME>/models`)
 - `T3MEMORY_DISABLE_EMBEDDINGS` — Set to `1` to disable local ONNX semantic search
+- `T3MEMORY_DISABLE_EMBED_DAEMON` — Set to `1` to disable the shared local embedding daemon
+- `T3MEMORY_EMBEDDER_IDLE_MS` — Override idle ONNX unload timeout in ms (default: `300000` = 5m; `0` disables)
 - `T3MEMORY_KEY` / `T3MEMORY_KEY_FILE` — Passphrase (or path to passphrase file) for an encrypted `memory.sqlite.enc` vault
 - `CODEX_HOME` — Override Codex directory (default: `~/.codex`)
 - `T3CODE_HOME` — Override T3 Code directory (default: `~/.t3`)

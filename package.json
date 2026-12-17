@@ -1,6 +1,6 @@
 {
   "name": "t3memory",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unified cross-agent conversation history & memory MCP server for T3 Code, Codex, Claude Code, Antigravity, OpenCode, Cursor, Windsurf, Gemini CLI, Cline, Roo Code, Aider, and Continue.",
   "keywords": [
     "mcp",

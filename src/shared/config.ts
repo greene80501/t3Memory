@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { T3MemoryConfig } from './types.js';
 
 export const APP_NAME = 't3memory';
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.4.0';
 
 export function getHomeDir(): string {
   return os.homedir();

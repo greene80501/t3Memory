@@ -2,6 +2,26 @@
 
 All notable changes to **t3Memory** are documented here.
 
+## [0.4.0] - 2026-12-17
+
+### Performance, Token Efficiency & Footprint
+- **Direct `onnxruntime-node` + pure-JS BERT WordPiece tokenizer:** Dropped `@huggingface/transformers`, `onnxruntime-web`, and `@img/sharp` (23 packages removed, ~168 MB smaller global install) and halved MCP cold startup latency (~425 ms -> ~210 ms).
+- **Confidence-gated hybrid search:** Skips ONNX query inference when lexical FTS5 already has a decisive rank-1 winner (`alwaysVectorSearch: false` default) while preserving 100% Recall@1 on both synthetic and real-history benchmarks (MCP `search` drops from ~330 ms to ~4 ms; synthetic hybrid P50 drops from ~8.6 ms to ~1.3 ms).
+- **Shared local embedding daemon (`t3memory embed-daemon`):** Loopback-only, Bearer-token-authenticated HTTP daemon auto-spawned by MCP servers so multiple concurrent threads share a single ONNX runtime instead of loading N × 150 MB copies.
+- **Worker-thread background embeddings & idle ONNX unload:** Offloads `scheduleEmbeddings()` to a short-lived `worker_threads` worker (eliminating main-thread `read()` stalls and permanent ONNX RAM retention), caps ONNX intra-op threads to `min(2, cpus)`, and auto-unloads idle in-process ONNX sessions after 5 minutes (`embedderIdleUnloadMs`).
+- **Int8 symmetric vector quantization:** Compresses 384-dim conversation and chunk vectors from 1,536 B to 388 B (3.96× smaller on disk and in RAM) with automatic one-time migration and direct SQLite filtering for `bestChunkMatches()`.
+- **Per-turn MCP token reduction:** Slimmed `tools/list` JSON schemas (`1,072 -> 757 tok`), switched `resources/list` to advertise only static resources (`2,612 -> ~95 tok`, `-96%`), and deduplicated the global agent rule block (`293 -> ~90 tok`).
+- **Stat-only dirty checks across all 12 adapters + Codex watermark fix:** Eliminated redundant directory walks on warm sync (~348 ms -> ~32 ms, 10.8× faster).
+- **SQLite index & FTS5 optimizations:** Dropped duplicate `idx_msg_conv_ord`, added reversed-path B-tree index (`idx_conv_files_rev`) for suffix file queries, and switched `conversations_fts` to contentless mode (`content='', contentless_delete=1`).
+
+### Added
+- **Database hygiene (`t3memory cleanup` & `maxStoredMessageChars`):** Dry-run / `--apply` command to reclaim disk space from stale backups, unused cached reranker models, oversized pasted messages (trimmed with head+tail preservation, default 32,000 chars), and SQLite `VACUUM`.
+- **Retroactive secret rescrub (`t3memory rescrub`):** Automatic one-time migration (`REDACTOR_VERSION = 2`) and CLI command to scrub legacy unredacted secrets from existing SQLite + FTS5 rows.
+
+### Fixed
+- Fixed cross-platform `file:///C:/...` URI normalization on macOS/Linux in `normalizeWorkspacePath()`.
+- Updated GitHub Actions CI to Node 24-native action versions (`checkout@v7`, `setup-node@v7`, `cache@v6`).
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
