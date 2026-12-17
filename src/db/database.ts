@@ -252,6 +252,11 @@ export class T3MemoryDatabase {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS meta_kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS sync_watermarks (
         source_key TEXT PRIMARY KEY,
         mtime_ms INTEGER NOT NULL DEFAULT 0,
@@ -450,6 +455,17 @@ export class T3MemoryDatabase {
            last_synced_at = excluded.last_synced_at`,
       )
       .run(sourceKey, Math.round(mtimeMs), Math.round(sizeBytes), Date.now());
+  }
+
+  public getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM meta_kv WHERE key = ?').get(key) as { value: string } | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  public setMeta(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO meta_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
   }
 
   public getConversationMtime(id: string): { sourceMtimeMs: number; messageCount: number; hasBody: boolean } | null {

@@ -12,11 +12,15 @@ import {
   type EmbedSyncReport,
 } from '../search/embeddings.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
+import { computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit, SyncReport } from '../shared/types.js';
 
 export class T3MemoryEngine {
   private lastAutoSyncAt = 0;
   private backgroundSyncScheduled = false;
+  private lastDirtyCheckAt = 0;
+  /** Sources re-synced by the most recent dirty check (for tests/diagnostics). */
+  public lastDirtySources: FingerprintSource[] = [];
   private embedRun: Promise<EmbedSyncReport | null> | null = null;
   private embedRequested = false;
   /** Last background embedding report (for status/tests). */
@@ -38,7 +42,13 @@ export class T3MemoryEngine {
   /**
    * Run incremental sync across all discovered local coding agents + configured extra sources.
    */
-  public syncAll(opts?: { force?: boolean; sources?: AgentSource[]; optimize?: boolean }): SyncReport {
+  public syncAll(opts?: {
+    force?: boolean;
+    sources?: AgentSource[];
+    optimize?: boolean;
+    /** Sync configured extra sources too (default: only when no `sources` filter is given). */
+    includeExtras?: boolean;
+  }): SyncReport {
     const startedAt = Date.now();
     const cfg = loadConfig();
     const paths = getDefaultAgentPaths();
@@ -82,7 +92,8 @@ export class T3MemoryEngine {
       });
     }
 
-    for (const extra of cfg.extraSources) {
+    const includeExtras = opts?.includeExtras ?? !allow;
+    for (const extra of includeExtras ? cfg.extraSources : []) {
       const key = `extra:${extra.id}`;
       reportSources[key] = syncExtraSource(this.db, extra, {
         force: opts?.force,
@@ -174,31 +185,83 @@ export class T3MemoryEngine {
     return this.db.searchConversations({ ...opts, queryVector });
   }
 
+  private readFingerprints(): Partial<Record<FingerprintSource, string>> {
+    try {
+      return JSON.parse(this.db.getMeta('source_fingerprints') ?? '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  private writeFingerprints(update: Partial<Record<FingerprintSource, string>>): void {
+    this.db.setMeta('source_fingerprints', JSON.stringify({ ...this.readFingerprints(), ...update }));
+  }
+
+  /** Full sync that also records per-source fingerprints taken *before* syncing. */
+  private syncAllTracked(): SyncReport {
+    const fps = computeFingerprints();
+    const rep = this.syncAll({ force: false });
+    this.writeFingerprints(fps);
+    return rep;
+  }
+
   /**
-   * Fast throttled freshness check called automatically before MCP queries.
-   * Runs stale-while-revalidate on the next tick when the DB is already populated.
+   * Instant freshness: stat-only fingerprints (~1-5 ms) decide which agent sources changed since
+   * their last sync, and only those are re-synced synchronously before the tool call answers.
+   * Returns the sources that were re-synced.
+   */
+  public syncDirtySources(): FingerprintSource[] {
+    const fps = computeFingerprints();
+    const prev = this.readFingerprints();
+    const dirty = FINGERPRINT_SOURCES.filter((s) => prev[s] !== fps[s]);
+    this.lastDirtySources = dirty;
+    if (dirty.length === 0) return dirty;
+    const rep = this.syncAll({ force: false, sources: dirty, includeExtras: false });
+    const update: Partial<Record<FingerprintSource, string>> = {};
+    for (const s of dirty) update[s] = fps[s];
+    this.writeFingerprints(update);
+    this.afterSync(rep);
+    return dirty;
+  }
+
+  /**
+   * Called automatically before MCP queries:
+   *  1. blocking full sync when the DB is empty (or `blocking`),
+   *  2. otherwise a synchronous dirty-source sync (only changed agents, throttled to `freshCheckMinIntervalMs`),
+   *  3. plus a periodic background full sync (extra sources, anything the fingerprints cannot see).
    */
   public ensureFresh(blocking = false): void {
     const cfg = loadConfig();
     const now = Date.now();
-    if (now - this.lastAutoSyncAt < cfg.autoSyncMinIntervalMs) return;
 
-    const stats = this.db.getStats();
-    if (blocking || stats.withBody === 0) {
+    if (blocking || this.db.getStats().withBody === 0) {
+      if (now - this.lastAutoSyncAt < cfg.autoSyncMinIntervalMs && !blocking) return;
       try {
-        this.afterSync(this.syncAll({ force: false }));
+        this.afterSync(this.syncAllTracked());
       } catch {
-        this.lastAutoSyncAt = now;
+        // non-fatal
       }
+      this.lastAutoSyncAt = now;
+      this.lastDirtyCheckAt = now;
       return;
     }
 
+    if (now - this.lastDirtyCheckAt >= cfg.freshCheckMinIntervalMs) {
+      this.lastDirtyCheckAt = now;
+      try {
+        this.syncDirtySources();
+      } catch {
+        // non-fatal: fall through to the background sync
+      }
+    }
+
+    if (now - this.lastAutoSyncAt < cfg.autoSyncMinIntervalMs) return;
     if (this.backgroundSyncScheduled) return;
     this.backgroundSyncScheduled = true;
     this.lastAutoSyncAt = now;
     setImmediate(() => {
       try {
-        this.afterSync(this.syncAll({ force: false }));
+        this.afterSync(this.syncAllTracked());
       } catch {
         // non-fatal
       } finally {

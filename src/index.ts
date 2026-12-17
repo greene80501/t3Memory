@@ -14,3 +14,4 @@ export * from './shared/redact.js';
 export * from './shared/types.js';
 export * from './shared/config.js';
 export * from './shared/text.js';
+export * from './sync/fingerprint.js';

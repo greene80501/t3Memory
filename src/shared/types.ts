@@ -112,6 +112,8 @@ export interface T3MemoryConfig {
   autoSyncMinIntervalMs: number;
   /** Build semantic vectors for new/changed chats in the background after each sync (default true). */
   autoEmbed: boolean;
+  /** Minimum ms between stat-only dirty checks before tool calls (default 750). */
+  freshCheckMinIntervalMs: number;
 }
 
 export interface SyncReport {
