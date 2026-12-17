@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { T3MemoryDatabase } from '../db/database.js';
@@ -15,8 +14,9 @@ import {
   saveConfig,
 } from '../shared/config.js';
 import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shared/text.js';
-import type { AgentSource, ExtraImportSource, MemoryNote } from '../shared/types.js';
+import type { AgentSource, ExtraImportSource, MemoryNote, RemoteHost } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
+import { ALL_REMOTE_AGENTS, pullRemoteHost, type RemoteAgent } from '../sync/remote.js';
 import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
 import { T3MemoryEngine } from '../sync/engine.js';
@@ -158,6 +158,9 @@ COMMANDS
   embed [--force]                      Build/update local ONNX semantic vectors (~768 KB in SQLite)
   dream [--llm] [--backend auto|codex|claude|ollama]
                                        Consolidate active projects/hosts/footprint (use --llm for AI-cleaned titles/summaries & profile)
+  sync-remote [<ssh-host>] [--label <name>] [--agents codex,claude-code,t3code]
+                                       Pull Codex, Claude Code, and T3 Code histories from a machine over SSH/Tailscale
+                                       (no host: re-sync every saved remote)
   remember <key> <title> <content> [--category ...] [--workspace <p>] [--supersedes <key,key>]
                                        Save a durable cross-agent memory note
   memories [--query <q>] [--all]       List or search saved memory notes (--all includes retired ones)
@@ -456,49 +459,36 @@ export async function runCli(argv: string[]): Promise<void> {
     }
 
     if (cmd === 'sync-remote') {
-      const sshHost = positionals[0];
-      if (!sshHost) {
-        console.error('Usage: t3memory sync-remote <ssh-host> [--label <name>] [--remote-dir ~/.codex]');
+      const cfg = loadConfig();
+      const agents =
+        typeof flags.agents === 'string'
+          ? (flags.agents.split(',').map((a) => a.trim()) as RemoteAgent[]).filter((a) => ALL_REMOTE_AGENTS.includes(a))
+          : undefined;
+      const targets: RemoteHost[] = positionals[0]
+        ? [{ host: positionals[0], label: typeof flags.label === 'string' ? flags.label : positionals[0], agents }]
+        : cfg.remotes;
+      if (targets.length === 0) {
+        console.error('Usage: t3memory sync-remote [<ssh-host>] [--label <name>] [--agents codex,claude-code,t3code]');
+        console.error('With no host, re-syncs every host saved in config.json "remotes".');
         process.exitCode = 1;
         return;
       }
-      const label =
-        typeof flags.label === 'string'
-          ? flags.label
-          : sshHost.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
-      const remoteDir = typeof flags['remote-dir'] === 'string' ? flags['remote-dir'] : '~/.codex';
-      const localCache = path.join(getDataDir(), 'remotes', label, 'codex');
-      fs.mkdirSync(localCache, { recursive: true });
-
-      const filesToPull = ['thread_history_1.sqlite', 'state_5.sqlite', 'session_index.jsonl'];
-      let pulled = 0;
-      for (const f of filesToPull) {
-        const res = spawnSync('scp', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', `${sshHost}:${remoteDir}/${f}`, path.join(localCache, f)], {
-          stdio: 'pipe',
-          encoding: 'utf8',
-        });
-        if (res.status === 0) {
-          pulled++;
-          console.log(`  [pulled] ${sshHost}:${remoteDir}/${f}`);
-        } else {
-          console.log(`  [skip]   ${f} (${(res.stderr || 'not found').trim().split('\n')[0]})`);
+      let anyPulled = false;
+      for (const t of targets) {
+        const rep = await pullRemoteHost(t);
+        console.log(`Remote ${rep.host} (label "${rep.label}"):`);
+        for (const [agent, r] of Object.entries(rep.agents)) {
+          console.log(`  - ${agent}: pulled ${r.pulled}, unchanged/missing ${r.skipped}${r.error ? ` (error: ${r.error})` : ''}`);
+          if (r.pulled > 0) anyPulled = true;
         }
       }
-      if (pulled === 0) {
-        console.error(`Failed to pull any Codex files from ${sshHost}:${remoteDir}. Check SSH/Tailscale access.`);
-        process.exitCode = 1;
-        return;
+      if (!anyPulled) console.log('Nothing new pulled.');
+      const rep = engine.syncAll({ force: false });
+      for (const [name, s] of Object.entries(rep.sources)) {
+        if (name.startsWith('extra:') && /-dir-/.test(name)) {
+          console.log(`  indexed ${name}: imported=${s.imported}, skipped=${s.skipped}${s.errors.length ? `, errors=${s.errors.join('; ')}` : ''}`);
+        }
       }
-
-      const cfg = loadConfig();
-      const id = `codex-dir-${label}`;
-      cfg.extraSources = cfg.extraSources.filter((s) => s.id !== id && path.resolve(s.path) !== path.resolve(localCache));
-      cfg.extraSources.push({ id, kind: 'codex-dir', path: localCache, label });
-      saveConfig(cfg);
-
-      const rep = engine.syncAll({ force: true });
-      const s = rep.sources[`extra:${id}`];
-      console.log(`Synced remote "${label}": discovered=${s?.discovered ?? 0}, imported=${s?.imported ?? 0}`);
       return;
     }
 

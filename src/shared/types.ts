@@ -114,13 +114,22 @@ export interface MemoryVersion {
 
 export interface ExtraImportSource {
   id: string;
-  kind: 'codex-dir' | 'claude-dir' | 'chatgpt-export' | 'markdown-dir';
+  kind: 'codex-dir' | 'claude-dir' | 't3-dir' | 'chatgpt-export' | 'markdown-dir';
   path: string;
   label?: string;
 }
 
+/** A remote machine whose agent histories are pulled over SSH by `t3memory sync-remote`. */
+export interface RemoteHost {
+  host: string;
+  label: string;
+  /** Agents to pull (default: all three). */
+  agents?: Array<'codex' | 'claude-code' | 't3code'>;
+}
+
 export interface T3MemoryConfig {
   extraSources: ExtraImportSource[];
+  remotes: RemoteHost[];
   includeSubagents: boolean;
   autoSyncMinIntervalMs: number;
   /** Build semantic vectors for new/changed chats in the background after each sync (default true). */

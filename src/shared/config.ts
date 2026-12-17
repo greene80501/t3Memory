@@ -37,6 +37,7 @@ export function ensureDataDir(): string {
 export function loadConfig(): T3MemoryConfig {
   const defaults: T3MemoryConfig = {
     extraSources: [],
+    remotes: [],
     includeSubagents: false,
     autoSyncMinIntervalMs: 8000,
     autoEmbed: true,
@@ -50,6 +51,9 @@ export function loadConfig(): T3MemoryConfig {
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     return {
       extraSources: Array.isArray(parsed.extraSources) ? parsed.extraSources : [],
+      remotes: Array.isArray(parsed.remotes)
+        ? parsed.remotes.filter((r: unknown) => r && typeof (r as { host?: unknown }).host === 'string')
+        : [],
       includeSubagents: Boolean(parsed.includeSubagents),
       autoSyncMinIntervalMs:
         typeof parsed.autoSyncMinIntervalMs === 'number' && parsed.autoSyncMinIntervalMs >= 1000

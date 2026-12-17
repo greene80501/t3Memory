@@ -47,8 +47,10 @@ node dist/bin.mjs embed
 # Consolidate active projects, hosts, and footprint into MEMORY.md (--llm uses local Codex/Claude/Ollama to clean messy titles/summaries)
 node dist/bin.mjs dream --llm
 
-# Pull & index a remote machine's Codex history over SSH/Tailscale
+# Pull & index a remote machine's Codex, Claude Code, and T3 Code history over SSH/Tailscale
+# (Claude transcripts transfer incrementally; the host is remembered in config.json)
 node dist/bin.mjs sync-remote my-dev-server --label dev-server
+node dist/bin.mjs sync-remote            # re-sync every saved host
 
 # Import extra sources (saved to ~/.t3memory/config.json for future syncs)
 node dist/bin.mjs import codex-dir /path/to/remote-codex --label home-pc

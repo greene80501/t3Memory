@@ -23,3 +23,4 @@ export * from './sync/fingerprint.js';
 export * from './search/rerank.js';
 export { buildWorkspaceBriefing } from './sync/brief.js';
 export { maybeRunMemoryMaintenance, runMemoryMaintenance } from './sync/maintenance.js';
+export * from './sync/remote.js';

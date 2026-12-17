@@ -16,9 +16,10 @@ import type { AdapterSyncResult } from './codex.js';
 export function syncT3Code(
   db: T3MemoryDatabase,
   t3Dir: string,
-  opts?: { force?: boolean; includeSubagents?: boolean },
+  opts?: { force?: boolean; includeSubagents?: boolean; hostLabel?: string },
 ): AdapterSyncResult {
   const result: AdapterSyncResult = { discovered: 0, imported: 0, skipped: 0, errors: [] };
+  const hostLabel = opts?.hostLabel ?? 'local';
   const statePath = path.join(t3Dir, 'userdata', 'statev2.sqlite');
   if (!fs.existsSync(statePath)) return result;
 
@@ -91,7 +92,7 @@ export function syncT3Code(
           continue;
         }
 
-        const id = `t3code:${threadId}`;
+        const id = hostLabel === 'local' ? `t3code:${threadId}` : `t3code:${hostLabel}:${threadId}`;
         const updatedAt = parseTimestampMs(th.updated_at);
         const createdAt = parseTimestampMs(th.created_at);
         const existing = db.getConversationMtime(id);
@@ -159,7 +160,7 @@ export function syncT3Code(
           id,
           source: 't3code',
           externalId: threadId,
-          hostId: 'local',
+          hostId: hostLabel,
           title,
           summary,
           workspace: normalizeWorkspacePath(worktree || projRoot),

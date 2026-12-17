@@ -11,6 +11,7 @@ import {
   parseTimestampMs,
 } from '../shared/text.js';
 import type { ExtraImportSource, ImportedConversation, ImportedMessage } from '../shared/types.js';
+import { syncT3Code } from './t3code.js';
 import { syncClaudeDir } from './claude.js';
 import { syncCodexDir, walkFiles, type AdapterSyncResult } from './codex.js';
 
@@ -28,6 +29,13 @@ export function syncExtraSource(
   }
   if (src.kind === 'claude-dir') {
     return syncClaudeDir(db, src.path, {
+      hostLabel: src.label || src.id,
+      force: opts?.force,
+      includeSubagents: opts?.includeSubagents,
+    });
+  }
+  if (src.kind === 't3-dir') {
+    return syncT3Code(db, src.path, {
       hostLabel: src.label || src.id,
       force: opts?.force,
       includeSubagents: opts?.includeSubagents,
