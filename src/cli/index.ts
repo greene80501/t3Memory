@@ -26,6 +26,7 @@ import { formatIsoDate, parseRelativeTimeRange, parseTimestampMs } from '../shar
 import type { AgentSource, ExtraImportSource, MemoryNote, RemoteHost } from '../shared/types.js';
 import { buildWorkspaceBriefing } from '../sync/brief.js';
 import { exportConversations } from '../sync/export.js';
+import { computeUsageStats, formatUsageStats } from '../sync/stats.js';
 import { ALL_REMOTE_AGENTS, pullRemoteHost, type RemoteAgent } from '../sync/remote.js';
 import { runMemoryMaintenance } from '../sync/maintenance.js';
 import { runLlmDreamConsolidation, runLocalDreamConsolidation } from '../sync/dream.js';
@@ -145,6 +146,8 @@ COMMANDS
   ui [--port 3737] [--host 127.0.0.1]  Launch a local web UI to browse/search history and manage memories
   export [<id>] [--format md|json] [--out <path>] [--source <src>] [--workspace <p>] [--when ...] [--include-memories]
                                        Export conversation(s) as secret-redacted Markdown or JSON
+  stats [--when today|this-week|30d] [--limit N] [--json]
+                                       Show usage analytics per agent, project, model, and touched files
   help                                 Show this help`);
 }
 
@@ -692,6 +695,19 @@ export async function runCli(argv: string[]): Promise<void> {
         );
         for (const f of res.filesWritten.slice(0, 10)) console.log(`  - ${f}`);
         if (res.filesWritten.length > 10) console.log(`  …(${res.filesWritten.length - 10} more)`);
+      }
+      return;
+    }
+
+    if (cmd === 'stats') {
+      const rep = computeUsageStats(db, {
+        when: typeof flags.when === 'string' ? flags.when : undefined,
+        limit: typeof flags.limit === 'string' ? Number(flags.limit) : 10,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(rep, null, 2));
+      } else {
+        console.log(formatUsageStats(rep));
       }
       return;
     }
