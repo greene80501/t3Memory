@@ -1,7 +1,9 @@
 /**
  * Central secret & credential redactor used both on ingest (before persisting to SQLite)
  * and as a defense-in-depth pass on search snippets / read outputs.
+ * Bump REDACTOR_VERSION whenever new patterns are added so existing DBs auto-rescrub once.
  */
+export const REDACTOR_VERSION = 2;
 
 interface RedactRule {
   label: string;

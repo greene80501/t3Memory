@@ -134,6 +134,7 @@ COMMANDS
                                        Manage excluded folder/path/chat patterns (e.g. "~/work/client-x/**")
   encrypt [--key-file <path>]          Encrypt memory.sqlite at rest (AES-256-GCM; uses T3MEMORY_KEY / T3MEMORY_KEY_FILE)
   decrypt [--key-file <path>]          Decrypt memory.sqlite.enc back to plaintext SQLite
+  rescrub                              Re-run secret redaction over already-stored messages, conversations, and memories
   maintain                             Retire duplicate memories and refresh auto-dream memories (runs daily in the MCP server)
   memory-history <key>                 Show a memory's current and past versions
   brief [--workspace <p>] [--hook]     Print the start-of-session briefing for a workspace (used by hooks)
@@ -631,6 +632,14 @@ export async function runCli(argv: string[]): Promise<void> {
       }
       console.error('Usage: t3memory exclude [list | add <glob> | remove <glob>]');
       process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'rescrub') {
+      const rep = db.rescrubSecrets();
+      console.log(
+        `Rescrubbed ${rep.messagesScrubbed} message(s), ${rep.conversationsScrubbed} conversation(s), ${rep.memoriesScrubbed} memory note(s). FTS5 integrity: ${db.verifyFtsIntegrity() ? 'ok' : 'FAILED'}.`,
+      );
       return;
     }
 

@@ -21,7 +21,7 @@ import {
   type VaultSession,
 } from '../shared/vault.js';
 import { isT3MemoryInternalPrompt } from '../shared/internal.js';
-import { redactSecrets } from '../shared/redact.js';
+import { REDACTOR_VERSION, redactSecrets } from '../shared/redact.js';
 import { firstMeaningfulSentence, formatIsoDate, makeShortId, truncate } from '../shared/text.js';
 import type {
   AgentSource,
@@ -373,6 +373,166 @@ export class T3MemoryDatabase {
     );
     if (!memCols.has('superseded_by')) this.db.exec('ALTER TABLE memories ADD COLUMN superseded_by TEXT');
     if (!memCols.has('superseded_at')) this.db.exec('ALTER TABLE memories ADD COLUMN superseded_at INTEGER');
+    if (Number(this.getMeta('redactor_version') ?? 0) < REDACTOR_VERSION) {
+      this.rescrubSecrets();
+    }
+  }
+
+  /**
+   * Re-run secret redaction across already-stored messages, conversations, and memories,
+   * keeping external-content FTS5 tables in sync. Records REDACTOR_VERSION in meta_kv.
+   */
+  public rescrubSecrets(): {
+    messagesScrubbed: number;
+    conversationsScrubbed: number;
+    memoriesScrubbed: number;
+  } {
+    let messagesScrubbed = 0;
+    let conversationsScrubbed = 0;
+    let memoriesScrubbed = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delMsgFts = this.db.prepare(
+        "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)",
+      );
+      const insMsgFts = this.db.prepare('INSERT INTO messages_fts(rowid, content) VALUES(?, ?)');
+      const updMsg = this.db.prepare('UPDATE messages SET content = ?, tool_summary = ? WHERE id = ?');
+
+      const msgRows = this.db
+        .prepare('SELECT id, content, tool_summary, is_fts_indexed FROM messages')
+        .all() as Array<{ id: number; content: string; tool_summary: string | null; is_fts_indexed: number }>;
+
+      for (const m of msgRows) {
+        const nextContent = redactSecrets(m.content || '');
+        const nextTool = m.tool_summary ? redactSecrets(m.tool_summary) : m.tool_summary;
+        if (nextContent !== m.content || nextTool !== m.tool_summary) {
+          if (m.is_fts_indexed === 1 && m.content.trim()) {
+            delMsgFts.run(m.id, m.content);
+          }
+          updMsg.run(nextContent, nextTool, m.id);
+          if (m.is_fts_indexed === 1 && nextContent.trim()) {
+            insMsgFts.run(m.id, nextContent);
+          }
+          messagesScrubbed++;
+        }
+      }
+
+      const updConv = this.db.prepare(
+        'UPDATE conversations SET title = ?, clean_title = ?, summary = ?, clean_summary = ?, body_preview = ? WHERE id = ?',
+      );
+      const delConvFts = this.db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?');
+      const insConvFts = this.db.prepare(
+        `INSERT INTO conversations_fts (conversation_id, title, summary, workspace, files_touched, tags, body_preview)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const convRows = this.db
+        .prepare(
+          'SELECT id, title, clean_title, summary, clean_summary, workspace, files_touched_json, tags_json, body_preview FROM conversations',
+        )
+        .all() as Array<{
+        id: string;
+        title: string;
+        clean_title: string | null;
+        summary: string;
+        clean_summary: string | null;
+        workspace: string | null;
+        files_touched_json: string;
+        tags_json: string;
+        body_preview: string;
+      }>;
+
+      for (const c of convRows) {
+        const title = redactSecrets(c.title || '');
+        const cleanTitle = c.clean_title ? redactSecrets(c.clean_title) : c.clean_title;
+        const summary = redactSecrets(c.summary || '');
+        const cleanSummary = c.clean_summary ? redactSecrets(c.clean_summary) : c.clean_summary;
+        const preview = redactSecrets(c.body_preview || '');
+        if (
+          title !== c.title ||
+          cleanTitle !== c.clean_title ||
+          summary !== c.summary ||
+          cleanSummary !== c.clean_summary ||
+          preview !== c.body_preview
+        ) {
+          updConv.run(title, cleanTitle, summary, cleanSummary, preview, c.id);
+          delConvFts.run(c.id);
+          insConvFts.run(
+            c.id,
+            cleanTitle || title,
+            cleanSummary || summary,
+            c.workspace || '',
+            safeParseStringArray(c.files_touched_json).join(' '),
+            safeParseStringArray(c.tags_json).join(' '),
+            preview,
+          );
+          conversationsScrubbed++;
+        }
+      }
+
+      const updMem = this.db.prepare('UPDATE memories SET title = ?, content = ? WHERE id = ?');
+      const delMemFts = this.db.prepare('DELETE FROM memories_fts WHERE memory_id = ?');
+      const insMemFts = this.db.prepare(
+        'INSERT INTO memories_fts (memory_id, mem_key, title, content, workspace, tags) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      const memRows = this.db
+        .prepare('SELECT id, mem_key, title, content, workspace, tags_json, superseded_by FROM memories')
+        .all() as Array<{
+        id: string;
+        mem_key: string;
+        title: string;
+        content: string;
+        workspace: string | null;
+        tags_json: string;
+        superseded_by: string | null;
+      }>;
+
+      for (const mem of memRows) {
+        const title = redactSecrets(mem.title || '');
+        const content = redactSecrets(mem.content || '');
+        if (title !== mem.title || content !== mem.content) {
+          updMem.run(title, content, mem.id);
+          delMemFts.run(mem.id);
+          if (!mem.superseded_by) {
+            insMemFts.run(
+              mem.id,
+              mem.mem_key,
+              title,
+              content,
+              mem.workspace || '',
+              safeParseStringArray(mem.tags_json).join(' '),
+            );
+          }
+          memoriesScrubbed++;
+        }
+      }
+
+      const updHist = this.db.prepare('UPDATE memory_history SET title = ?, content = ? WHERE id = ?');
+      const histRows = this.db
+        .prepare('SELECT id, title, content FROM memory_history')
+        .all() as Array<{ id: number; title: string; content: string }>;
+      for (const h of histRows) {
+        const title = redactSecrets(h.title || '');
+        const content = redactSecrets(h.content || '');
+        if (title !== h.title || content !== h.content) {
+          updHist.run(title, content, h.id);
+        }
+      }
+
+      this.setMeta('redactor_version', String(REDACTOR_VERSION));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (messagesScrubbed > 0 || conversationsScrubbed > 0) {
+      this.vocabCache = null;
+    }
+    if (memoriesScrubbed > 0) {
+      this.exportMemoryMarkdown();
+    }
+    return { messagesScrubbed, conversationsScrubbed, memoriesScrubbed };
   }
 
   /** Short id that no *other* conversation already uses (falls back to the disambiguated form). */
