@@ -66,6 +66,17 @@ async function main() {
     sourcemap: true,
   });
 
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'search', 'embed-worker.ts')],
+    outfile: path.join(distDir, 'embed-worker.mjs'),
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    packages: 'external',
+    sourcemap: true,
+  });
+
   console.log(`Built t3Memory -> ${distDir}`);
 }
 

@@ -45,6 +45,7 @@ export function loadConfig(): T3MemoryConfig {
     freshCheckMinIntervalMs: 750,
     rerank: false,
     alwaysVectorSearch: false,
+    embedderIdleUnloadMs: 300_000,
     autoMaintainHours: 24,
   };
   const cfgPath = getConfigPath();
@@ -70,6 +71,10 @@ export function loadConfig(): T3MemoryConfig {
           : defaults.freshCheckMinIntervalMs,
       rerank: Boolean(parsed.rerank),
       alwaysVectorSearch: Boolean(parsed.alwaysVectorSearch),
+      embedderIdleUnloadMs:
+        typeof parsed.embedderIdleUnloadMs === 'number' && parsed.embedderIdleUnloadMs >= 0
+          ? parsed.embedderIdleUnloadMs
+          : defaults.embedderIdleUnloadMs,
       autoMaintainHours:
         typeof parsed.autoMaintainHours === 'number' && parsed.autoMaintainHours >= 0
           ? parsed.autoMaintainHours

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { getEmbedderStatus, T3MemoryDatabase, T3MemoryEngine } from '../dist/lib.mjs';
+import { disposeLocalEmbedder, embedQuery, getEmbedderStatus, isEmbedderLoaded, T3MemoryDatabase, T3MemoryEngine } from '../dist/lib.mjs';
 import { cleanupTempDir, makeTempDir } from './helpers.mjs';
 
 // Share the real model cache so tests never re-download the ONNX model into temp dirs.
@@ -73,6 +73,7 @@ test('MCP-style auto-sync embeds newly imported chats in the background', { time
       await engine.whenIdle();
       assert.equal(db.getStats().withBody, 2);
       assert.equal(db.getEmbeddingCount(), 2, 'both new chats embedded without a manual embed call');
+      assert.equal(isEmbedderLoaded(), false, 'background worker kept ONNX out of the main MCP thread');
 
       // A newly added chat gets embedded on the next sync; unchanged ones are skipped by hash.
       fs.writeFileSync(path.join(notes, 'c.md'), '# Terraform state locking\nDynamoDB lock table.');
@@ -82,6 +83,15 @@ test('MCP-style auto-sync embeds newly imported chats in the background', { time
       assert.equal(db.getEmbeddingCount(), 3);
       assert.equal(engine.lastAutoEmbed.embedded, 1);
       assert.equal(engine.lastAutoEmbed.skipped, 2);
+
+      // Verify explicit dispose / idle unload clears the in-process ONNX cache cleanly.
+      process.env.T3MEMORY_EMBEDDER_IDLE_MS = '120';
+      await embedQuery('grafana alerting');
+      assert.equal(isEmbedderLoaded(), true);
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(isEmbedderLoaded(), false, 'idle timer unloaded ONNX embedder');
+      delete process.env.T3MEMORY_EMBEDDER_IDLE_MS;
+      await disposeLocalEmbedder();
 
       // CLI-style engines never queue background work.
       const cliEngine = new T3MemoryEngine(db, { backgroundEmbed: false });

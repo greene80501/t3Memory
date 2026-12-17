@@ -149,6 +149,8 @@ export interface T3MemoryConfig {
   rerank: boolean;
   /** Always invoke ONNX vector search even when lexical FTS5 already has a decisive match (default false). */
   alwaysVectorSearch: boolean;
+  /** Unload cached ONNX embedder after this many idle ms to reclaim RAM (default 300000 = 5m, 0 = never). */
+  embedderIdleUnloadMs: number;
   /** Hours between automatic memory maintenance passes in the MCP server (default 24, 0 = off). */
   autoMaintainHours: number;
 }

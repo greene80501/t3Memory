@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { T3MemoryDatabase } from '../db/database.js';
-import { getDataDir } from '../shared/config.js';
+import { getDataDir, loadConfig } from '../shared/config.js';
 import { truncate } from '../shared/text.js';
 import type { ConversationRow } from '../shared/types.js';
 
@@ -10,14 +11,61 @@ export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-en-v1.5';
 const TRANSFORMERS_MODULE = '@huggingface/transformers';
 const BGE_QUERY_PREFIX = 'Represent this sentence for searching relevant passages: ';
 
-type FeatureExtractor = (
+type FeatureExtractor = ((
   input: string | string[],
   options?: { pooling?: string; normalize?: boolean },
-) => Promise<{ data: Float32Array; dims: number[] }>;
+) => Promise<{ data: Float32Array; dims: number[] }>) & {
+  dispose?: () => Promise<void> | void;
+};
 
 let cachedExtractor: FeatureExtractor | null = null;
 let loadingPromise: Promise<FeatureExtractor> | null = null;
 let loadFailedReason: string | null = null;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function resolveIdleUnloadMs(): number {
+  const envVal = process.env.T3MEMORY_EMBEDDER_IDLE_MS?.trim();
+  if (envVal !== undefined && envVal !== '') {
+    const n = Number(envVal);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return loadConfig().embedderIdleUnloadMs;
+}
+
+function touchIdleTimer(): void {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  const ms = resolveIdleUnloadMs();
+  if (ms <= 0 || !cachedExtractor) return;
+  idleTimer = setTimeout(() => {
+    void disposeLocalEmbedder();
+  }, ms);
+  idleTimer.unref?.();
+}
+
+export function isEmbedderLoaded(): boolean {
+  return cachedExtractor !== null;
+}
+
+/** Dispose the cached ONNX embedder to reclaim native memory when idle or exiting. */
+export async function disposeLocalEmbedder(): Promise<void> {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  const ext = cachedExtractor;
+  cachedExtractor = null;
+  loadingPromise = null;
+  if (ext && typeof ext.dispose === 'function') {
+    try {
+      await ext.dispose();
+    } catch {
+      // best-effort native release
+    }
+  }
+}
 
 export function getModelsCacheDir(): string {
   const override = process.env.T3MEMORY_MODELS_DIR?.trim();
@@ -57,7 +105,10 @@ export function describeEmbedderStatus(status = getEmbedderStatus()): string {
 
 export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise<FeatureExtractor | null> {
   if (process.env.T3MEMORY_DISABLE_EMBEDDINGS === '1') return null;
-  if (cachedExtractor) return cachedExtractor;
+  if (cachedExtractor) {
+    touchIdleTimer();
+    return cachedExtractor;
+  }
   if (loadFailedReason) return null;
 
   if (!loadingPromise) {
@@ -72,11 +123,18 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
         );
       }
       transformers.env.cacheDir = getModelsCacheDir();
+      // Cap ONNX thread pool so inference doesn't peg all CPU cores or starve MCP RPCs.
+      const threads = Math.min(2, Math.max(1, os.cpus().length));
       // Keep stdout 100% clean for MCP JSON-RPC!
       const ext = (await transformers.pipeline('feature-extraction', modelName, {
         dtype: 'q8',
-      })) as unknown as FeatureExtractor;
+        session_options: {
+          intraOpNumThreads: threads,
+          interOpNumThreads: 1,
+        },
+      } as Record<string, unknown>)) as unknown as FeatureExtractor;
       cachedExtractor = ext;
+      touchIdleTimer();
       return ext;
     })().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -87,6 +145,7 @@ export async function getLocalEmbedder(modelName = DEFAULT_EMBED_MODEL): Promise
   }
 
   const ext = await loadingPromise;
+  if (ext !== null) touchIdleTimer();
   return ext || null;
 }
 
@@ -230,6 +289,7 @@ export async function syncConversationEmbeddings(
       const out = await ext(text, { pooling: 'mean', normalize: true });
       db.saveEmbedding(conv.id, model, hash, new Float32Array(out.data));
       embedded++;
+      await new Promise<void>((r) => setImmediate(r));
     }
 
     if (conv.messageCount > CHUNK_MIN_MESSAGES) {

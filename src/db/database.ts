@@ -1380,6 +1380,11 @@ export class T3MemoryDatabase {
     ).map((r) => ({ ordinal: Number(r.ordinal), role: String(r.role), content: String(r.content) }));
   }
 
+  public invalidateVectorCaches(): void {
+    this.embeddingCache = null;
+    this.chunkCache = null;
+  }
+
   public getEmbeddingCount(): number {
     const r = this.db.prepare('SELECT COUNT(*) AS cnt FROM embeddings').get() as { cnt: number };
     return Number(r?.cnt ?? 0);

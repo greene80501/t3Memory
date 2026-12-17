@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { discoverAntigravityRoots, syncAntigravityRoots } from '../adapters/antigravity.js';
 import { syncClaudeDir } from '../adapters/claude.js';
 import { syncCodexDir, type AdapterSyncResult } from '../adapters/codex.js';
@@ -143,7 +147,8 @@ export class T3MemoryEngine {
 
   /**
    * Queue a non-blocking incremental embedding pass (unchanged chats are skipped by text hash).
-   * Coalesces: at most one run in flight plus one queued follow-up.
+   * Offloads to a short-lived worker thread when available so the MCP main thread neither stalls
+   * nor retains ONNX RAM after background indexing completes.
    */
   public scheduleEmbeddings(): Promise<EmbedSyncReport | null> {
     if (!loadConfig().autoEmbed || !getEmbedderStatus().available) return Promise.resolve(null);
@@ -156,7 +161,8 @@ export class T3MemoryEngine {
       do {
         this.embedRequested = false;
         try {
-          rep = await syncConversationEmbeddings(this.db);
+          rep = await this.runBackgroundEmbedPass();
+          this.db.invalidateVectorCaches();
           this.lastAutoEmbed = rep;
         } catch {
           rep = null;
@@ -167,6 +173,20 @@ export class T3MemoryEngine {
       this.embedRun = null;
     });
     return this.embedRun;
+  }
+
+  private async runBackgroundEmbedPass(): Promise<EmbedSyncReport> {
+    if (this.backgroundEmbed && !this.db.encrypted && process.env.T3MEMORY_INLINE_EMBED !== '1') {
+      const workerPath = resolveEmbedWorkerPath();
+      if (workerPath) {
+        try {
+          return await runEmbedWorker(workerPath, this.db.dbPath);
+        } catch {
+          // Fall back to in-process yielding embed if worker cannot start
+        }
+      }
+    }
+    return syncConversationEmbeddings(this.db);
   }
 
   /** Resolves once any in-flight background embedding pass has finished. */
@@ -380,4 +400,41 @@ export class T3MemoryEngine {
       topicMatches,
     };
   }
+}
+
+function resolveEmbedWorkerPath(): string | null {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidate = path.join(dir, 'embed-worker.mjs');
+    return fs.existsSync(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function runEmbedWorker(workerPath: string, dbPath: string): Promise<EmbedSyncReport> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(workerPath, {
+      workerData: { dbPath },
+      env: process.env,
+    });
+    let settled = false;
+    worker.once('message', (msg: { ok?: boolean; report?: EmbedSyncReport; error?: string }) => {
+      settled = true;
+      if (msg?.ok && msg.report) resolve(msg.report);
+      else reject(new Error(msg?.error || 'embed worker failed'));
+    });
+    worker.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    worker.once('exit', (code) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`embed worker exited with code ${code}`));
+      }
+    });
+  });
 }
