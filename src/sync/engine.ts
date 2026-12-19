@@ -11,12 +11,14 @@ import { ADDITIONAL_AGENT_ADAPTERS } from '../adapters/registry.js';
 import { syncT3Code } from '../adapters/t3code.js';
 import type { SearchOptions, T3MemoryDatabase } from '../db/database.js';
 import {
+  DEFAULT_EMBED_MODEL,
   embedQuery,
   findSemanticFocusOrdinal,
   getEmbedderStatus,
   syncConversationEmbeddings,
   type EmbedSyncReport,
 } from '../search/embeddings.js';
+import { QueryVectorCache } from '../search/query-cache.js';
 import { rerankHits } from '../search/rerank.js';
 import { isLexicalResultDecisive } from '../search/ranking.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
@@ -232,6 +234,12 @@ export class T3MemoryEngine {
     return this.searchHybridRaw(opts);
   }
 
+  private readonly queries = new QueryVectorCache();
+
+  private queryVector(query: string): Promise<Float32Array | null> {
+    return this.queries.get(query, DEFAULT_EMBED_MODEL, () => embedQuery(query));
+  }
+
   private async searchHybridRaw(
     opts: Omit<SearchOptions, 'queryVector'> & { useVectors?: boolean; forceVectors?: boolean },
   ): Promise<SearchHit[]> {
@@ -248,10 +256,10 @@ export class T3MemoryEngine {
     if (!alwaysVec) {
       const prepared = this.db.prepareHybridSearch(opts);
       if (isLexicalResultDecisive(opts.query, prepared.hits)) return prepared.hits;
-      return prepared.finish(await embedQuery(opts.query));
+      return prepared.finish(await this.queryVector(opts.query));
     }
 
-    const queryVector = await embedQuery(opts.query);
+    const queryVector = await this.queryVector(opts.query);
     return this.db.searchConversations({ ...opts, queryVector });
   }
 

@@ -1,3 +1,4 @@
+import { QueryVectorCache } from './query-cache.js';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -77,6 +78,7 @@ export async function startEmbedDaemon(opts?: {
 
   // A single inference at a time bounds CPU use. Allow interactive queries
   // to run before the next document, without preempting an active request.
+  const vectors = new QueryVectorCache();
   const queries: Array<() => void> = [];
   const documents: Array<() => void> = [];
   let busy = false;
@@ -126,7 +128,9 @@ export async function startEmbedDaemon(opts?: {
         };
         const text = typeof body.text === 'string' ? body.text : '';
         const model = typeof body.model === 'string' ? body.model : DEFAULT_EMBED_MODEL;
-        const vec = await infer(text, model, body.mode === 'document');
+        const vec = body.mode === 'document'
+          ? await infer(text, model, true)
+          : await vectors.get(text, model, () => infer(text, model, false));
         if (!vec) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'embedder unavailable' }));

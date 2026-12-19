@@ -19,3 +19,13 @@ Claude Code and Antigravity file events can trigger an early freshness check. Pe
 The benchmark uses SQLite backup to create temporary copies of the same snapshot. It runs each build in a separate process. It disables external source refresh and shared inference so each process measures the same inputs and owns its model. It removes the copies after the comparison.
 
 The benchmark compares ordered search results, context, focus, outlines, embedding counts, and stored vector bytes. It excludes vector write timestamps and fixes the clock for ranking. It reports median elapsed time, average process CPU time, resident memory after unchanged checks and peak resident memory. Short and long edits change cleaned metadata. The append test writes a synthetic conversation and extends it over five passes. Timings cover the library calls and exclude MCP transport. CPU timers can report zero for short samples. Repeat the comparison on an idle machine before drawing conclusions about small differences.
+
+## Agent requests
+
+The MCP server keeps up to eight formatted list and memory responses. Each database connection keeps the last lexical ranking and up to four sets of snippets. SQLite data_version detects commits by other clients. SQLite total_changes detects local writes. A changed revision prevents reuse. Queries still apply filters and time-dependent scoring on every search.
+
+The engine and shared daemon each keep up to 16 query vectors. Identical concurrent requests share a promise. Failed or unavailable inference is retried on the next request. The cache uses a digest of the model and exact input. Document indexing bypasses this cache.
+
+Message reads count the visible rows and fetch the requested page in a SQLite snapshot. This preserves offsets when hidden tool calls or gaps separate messages. Long outlines select the user and reply positions before fetching their content.
+
+To benchmark repeated requests, copy the reference build's dist/lib.mjs to dist/before-queries.mjs. Build the candidate and run node bench/compare-queries.mjs. The benchmark connects a real MCP client to each server through the SDK in-memory transport. It uses separate copies of a single SQLite snapshot. It fixes the ranking clock and runs inside the freshness interval to exclude unrelated imports. It checks response hashes and reports average elapsed and CPU time after one warmup per request. The measurements exclude client startup, external transport, source scans and model startup.

@@ -286,6 +286,8 @@ export class T3MemoryDatabase {
         created_at INTEGER NOT NULL DEFAULT 0,
         UNIQUE(conversation_id, ordinal)
       );
+      CREATE INDEX IF NOT EXISTS idx_dialogue_page ON messages(conversation_id, ordinal, role)
+        WHERE role IN ('user', 'assistant');
 
       DROP INDEX IF EXISTS idx_msg_conv_ord;
 
@@ -1615,7 +1617,7 @@ export class T3MemoryDatabase {
     return data_version;
   }
 
-  private searchRevision(): string {
+  public readRevision(): string {
     const { changes } = this.db.prepare('SELECT total_changes() AS changes').get() as { changes: number };
     return this.refreshSearchCaches() + '/' + changes;
   }
@@ -1721,14 +1723,26 @@ export class T3MemoryDatabase {
   public getConversationOutline(conversationId: string, maxTurns = 24): OutlineEntry[] {
     const conv = this.getConversation(conversationId);
     if (!conv) return [];
+    // On long threads, sample positions from the covering index before
+    // loading message text. Keep the two reads in one SQLite snapshot.
+    const sample = conv.messageCount > 120 && maxTurns <= 60;
+    if (sample) this.db.exec('SAVEPOINT outline_page');
+    try {
+      return this.sampleOutline(conv.id, maxTurns, sample);
+    } finally {
+      if (sample) this.db.exec('RELEASE outline_page');
+    }
+  }
+
+  private sampleOutline(id: string, maxTurns: number, sample: boolean): OutlineEntry[] {
     const rows = this.db
       .prepare(
-        `SELECT ordinal, role, content, tool_summary, created_at
+        `SELECT ordinal, role ${sample ? '' : ', content, tool_summary, created_at'}
          FROM messages
          WHERE conversation_id = ? AND role IN ('user', 'assistant')
          ORDER BY ordinal ASC`,
       )
-      .all(conv.id) as Array<{
+      .all(id) as Array<{
         ordinal: number;
         role: string;
         content: string;
@@ -1752,6 +1766,20 @@ export class T3MemoryDatabase {
         if (positions[idx] !== undefined) selected.push(positions[idx]);
       }
       selected.push(...positions.slice(positions.length - tail));
+    }
+
+    if (sample && selected.length) {
+      const positionsByOrdinal = new Map<number, number>();
+      for (const i of selected) {
+        positionsByOrdinal.set(rows[i].ordinal, i);
+        if (rows[i + 1]?.role === 'assistant') positionsByOrdinal.set(rows[i + 1].ordinal, i + 1);
+      }
+      const ordinals = [...positionsByOrdinal.keys()];
+      const selectedRows = this.db.prepare(
+        `SELECT ordinal, role, content, tool_summary, created_at FROM messages
+         WHERE conversation_id = ? AND ordinal IN (${ordinals.map(() => '?').join(',')})`,
+      ).all(id, ...ordinals) as typeof rows;
+      for (const row of selectedRows) rows[positionsByOrdinal.get(row.ordinal)!] = row;
     }
 
     return selected.map((i) => {
@@ -1824,40 +1852,41 @@ export class T3MemoryDatabase {
       };
     }
 
-    const allRows = this.db
-      .prepare(
-        `SELECT id, conversation_id, ordinal, role, content, tool_summary, model, created_at
-         FROM messages
-         WHERE conversation_id = ?
-         ${opts.includeTools ? '' : "AND role IN ('user', 'assistant')"}
-         ORDER BY ordinal ASC`,
-      )
-      .all(conv.id) as Record<string, unknown>[];
-
-    const totalMessages = allRows.length;
+    const where = `conversation_id = ? ${opts.includeTools ? '' : "AND role IN ('user', 'assistant')"}`;
     const limit = Math.max(1, Math.min(opts.turnLimit ? opts.turnLimit * 2 : 12, 120));
-
-    let focusOrdinal: number | null = typeof opts.around === 'number' ? opts.around : null;
+    let focusOrdinal = typeof opts.around === 'number' ? opts.around : null;
     if (focusOrdinal === null && opts.focus?.trim()) {
       focusOrdinal = this.findBestOrdinalInConversation(conv.id, opts.focus);
     }
 
+    // Keep the counts and page in one snapshot. Ordinals may have gaps,
+    // so compute offsets among visible messages rather than subtracting ordinals.
+    let totalMessages: number;
     let sliced: Record<string, unknown>[];
-    if (focusOrdinal !== null) {
-      const win = Math.max(1, Math.min(opts.window ?? Math.ceil(limit / 2), 20));
-      let idx = allRows.findIndex((r) => Number(r.ordinal) >= focusOrdinal!);
-      if (idx === -1) idx = Math.max(0, totalMessages - 1);
-      const start = Math.max(0, idx - win);
-      const end = Math.min(totalMessages, idx + win + 1);
-      sliced = allRows.slice(start, end);
-    } else if (opts.fromEnd) {
+    this.db.exec('SAVEPOINT read_page');
+    try {
+      totalMessages = Number(this.db.prepare(`SELECT count(*) AS n FROM messages WHERE ${where}`).get(conv.id)?.n);
       const offset = Math.max(0, opts.offset ?? 0);
-      const end = Math.max(0, totalMessages - offset);
-      const start = Math.max(0, end - limit);
-      sliced = allRows.slice(start, end);
-    } else {
-      const offset = Math.max(0, opts.offset ?? 0);
-      sliced = allRows.slice(offset, offset + limit);
+      let start = offset;
+      let end = Math.min(totalMessages, start + limit);
+      if (focusOrdinal !== null) {
+        const win = Math.max(1, Math.min(opts.window ?? Math.ceil(limit / 2), 20));
+        const before = this.db.prepare(`SELECT count(*) AS n FROM messages WHERE ${where} AND ordinal < ?`)
+          .get(conv.id, focusOrdinal);
+        const idx = Math.min(Number(before?.n), Math.max(0, totalMessages - 1));
+        start = Math.max(0, idx - win);
+        end = Math.min(totalMessages, idx + win + 1);
+      } else if (opts.fromEnd) {
+        end = Math.max(0, totalMessages - offset);
+        start = Math.max(0, end - limit);
+      }
+      const skip = Math.trunc(Math.min(start, totalMessages));
+      sliced = this.db.prepare(
+        `SELECT id, conversation_id, ordinal, role, content, tool_summary, model, created_at
+         FROM messages WHERE ${where} ORDER BY ordinal ASC LIMIT ? OFFSET ?`,
+      ).all(conv.id, Math.max(0, Math.trunc(end) - skip), skip);
+    } finally {
+      this.db.exec('RELEASE read_page');
     }
 
     const maxChars = Math.max(200, Math.min(opts.maxCharsPerMessage ?? 1000, 20000));
@@ -1908,16 +1937,26 @@ export class T3MemoryDatabase {
     return vocab;
   }
 
-  /** Hold lexical scores only for the duration of this query's asynchronous embedding. */
+  // Reuse only query-dependent work. Recompute filters and recency on every call.
+  private lastLexical?: { revision: string; query: string; value: ReturnType<T3MemoryDatabase['rankLexical']> };
+  private readonly recentSnippets = new Map<string, SearchHit['snippets'][]>();
+  private snippetRevision?: string;
+
   public prepareHybridSearch(options: SearchOptions) {
     const opts = { ...options, queryVector: null };
-    const revision = this.searchRevision();
+    const revision = this.readRevision();
     const state: { lexical?: ReturnType<T3MemoryDatabase['rankLexical']> } = {};
+    if (this.lastLexical?.revision === revision && this.lastLexical.query === options.query) {
+      state.lexical = this.lastLexical.value;
+    }
     const hits = this.runSearch(opts, state);
+    if (state.lexical && options.query.length <= 512) {
+      this.lastLexical = { revision, query: options.query, value: state.lexical };
+    }
     return {
       hits,
       finish: (queryVector: Float32Array | null) =>
-        this.runSearch({ ...opts, queryVector }, revision === this.searchRevision() ? state : undefined),
+        this.runSearch({ ...opts, queryVector }, revision === this.readRevision() ? state : undefined),
     };
   }
 
@@ -2214,6 +2253,19 @@ export class T3MemoryDatabase {
     const bodyIds = hits.filter((h) => h.conversation.hasBody).map((h) => h.conversation.id);
     if (bodyIds.length === 0) return;
 
+    const revision = this.readRevision();
+    if (revision !== this.snippetRevision) {
+      this.recentSnippets.clear();
+      this.snippetRevision = revision;
+    }
+    // Include catalog-only positions so snippets cannot shift between rows.
+    const key = JSON.stringify([matchExpr, queryTerms, hits.map(h => h.conversation.id)]);
+    const cached = this.recentSnippets.get(key);
+    if (cached) {
+      hits.forEach((hit, i) => { hit.snippets = cached[i].map(s => ({ ...s })); });
+      return;
+    }
+
     const placeholders = bodyIds.map(() => '?').join(',');
     try {
       const rows = this.db
@@ -2264,6 +2316,10 @@ export class T3MemoryDatabase {
             createdAt,
           }));
         }
+      }
+      if (key.length <= 8192) {
+        if (this.recentSnippets.size >= 4) this.recentSnippets.delete(this.recentSnippets.keys().next().value!);
+        this.recentSnippets.set(key, hits.map(h => h.snippets.map(s => ({ ...s }))));
       }
     } catch {
       // ignore

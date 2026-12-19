@@ -190,6 +190,26 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
     { instructions: MCP_INSTRUCTIONS },
   );
 
+  // Cache only bounded, already formatted text. Never retain raw memory rows.
+  const recent = new Map<string, string>();
+  let revision: string | undefined;
+  function readText(key: string, render: () => string): string {
+    if (key.length > 1024) return render();
+    const current = engine.db.readRevision();
+    if (revision !== current) {
+      revision = current;
+      recent.clear();
+    }
+    const cached = recent.get(key);
+    if (cached !== undefined) return cached;
+    const text = render();
+    if (text.length <= 16384) {
+      if (recent.size >= 8) recent.delete(recent.keys().next().value!);
+      recent.set(key, text);
+    }
+    return text;
+  }
+
   // 1. list
   server.tool(
     'list',
@@ -211,7 +231,7 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       engine.ensureFresh();
       const range = args.when ? parseRelativeTimeRange(args.when) : {};
       const sinceMs = args.since ? parseTimestampMs(args.since) : range.sinceMs;
-      const rows = engine.db.listConversations({
+      const options = {
         source: parseSource(args.source),
         file: args.file,
         branch: args.branch,
@@ -221,12 +241,13 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
         limit: Math.max(1, Math.min(Math.round(args.limit ?? 10), 50)),
         offset: Math.max(0, Math.round(args.offset ?? 0)),
         includeCatalogOnly: args.includeCatalogOnly ?? false,
-      });
-      const stats = engine.db.getStats();
-      const heading = `Conversations (${rows.length}/${stats.withBody} readable):`;
-      return {
-        content: [{ type: 'text', text: formatConversationList(rows, heading, { full: args.detail === 'full' }) }],
       };
+      const text = readText(JSON.stringify(['list', options, args.detail]), () => {
+        const rows = engine.db.listConversations(options);
+        const heading = `Conversations (${rows.length}/${engine.db.countEmbeddingCandidates()} readable):`;
+        return formatConversationList(rows, heading, { full: args.detail === 'full' });
+      });
+      return { content: [{ type: 'text', text }] };
     },
   );
 
@@ -505,13 +526,14 @@ export function createT3MemoryMcpServer(engine: T3MemoryEngine): McpServer {
       }
 
       if (args.action === 'get') {
-        const notes = engine.db.listMemories({
+        const options = {
           query: args.query,
           category: parseCategory(args.category),
           workspace: args.workspace,
           limit: 20,
-        });
-        return { content: [{ type: 'text', text: formatMemories(notes, 3800) }] };
+        };
+        const text = readText(JSON.stringify(['get', options]), () => formatMemories(engine.db.listMemories(options), 3800));
+        return { content: [{ type: 'text', text }] };
       }
 
       if (args.action === 'save') {
