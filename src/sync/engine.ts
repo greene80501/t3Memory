@@ -21,7 +21,7 @@ import { rerankHits } from '../search/rerank.js';
 import { isLexicalResultDecisive } from '../search/ranking.js';
 import { getDefaultAgentPaths, loadConfig, normalizeWorkspacePath } from '../shared/config.js';
 import { maybeRunMemoryMaintenance } from './maintenance.js';
-import { computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
+import { sourceMonitor, computeFingerprints, FINGERPRINT_SOURCES, type FingerprintSource } from './fingerprint.js';
 import type { AgentSource, ConversationRow, MemoryNote, SearchHit, SyncReport } from '../shared/types.js';
 
 export class T3MemoryEngine {
@@ -126,7 +126,7 @@ export class T3MemoryEngine {
 
     this.lastAutoSyncAt = Date.now();
     const stats = this.db.getStats();
-    this.db.exportMemoryMarkdown();
+    this.db.exportMemoryMarkdown(undefined, stats);
 
     return {
       startedAt,
@@ -151,7 +151,9 @@ export class T3MemoryEngine {
    * nor retains ONNX RAM after background indexing completes.
    */
   public scheduleEmbeddings(): Promise<EmbedSyncReport | null> {
-    if (!loadConfig().autoEmbed || !getEmbedderStatus().available) return Promise.resolve(null);
+    if (!loadConfig().autoEmbed || !this.db.hasPendingEmbeddings() || !getEmbedderStatus().available) {
+      return Promise.resolve(null);
+    }
     if (this.embedRun) {
       this.embedRequested = true;
       return this.embedRun;
@@ -163,11 +165,11 @@ export class T3MemoryEngine {
         try {
           rep = await this.runBackgroundEmbedPass();
           this.db.invalidateVectorCaches();
-          this.lastAutoEmbed = rep;
+          if (rep) this.lastAutoEmbed = rep;
         } catch {
           rep = null;
         }
-      } while (this.embedRequested);
+      } while (this.embedRequested && this.db.hasPendingEmbeddings());
       return rep;
     })().finally(() => {
       this.embedRun = null;
@@ -175,14 +177,18 @@ export class T3MemoryEngine {
     return this.embedRun;
   }
 
-  private async runBackgroundEmbedPass(): Promise<EmbedSyncReport> {
+  private async runBackgroundEmbedPass(): Promise<EmbedSyncReport | null> {
     if (this.backgroundEmbed && !this.db.encrypted && process.env.T3MEMORY_INLINE_EMBED !== '1') {
-      const workerPath = resolveEmbedWorkerPath();
+      const workerPath = resolveWorkerPath();
       if (workerPath) {
+        const lease = this.db.acquireEmbeddingLease();
+        if (!lease) return null;
         try {
-          return await runEmbedWorker(workerPath, this.db.dbPath);
+          return await runWorker<EmbedSyncReport>(workerPath, { dbPath: this.db.dbPath, lease });
         } catch {
-          // Fall back to in-process yielding embed if worker cannot start
+          // Fall back to in-process yielding embed if worker cannot start.
+        } finally {
+          this.db.releaseEmbeddingLease(lease);
         }
       }
     }
@@ -195,12 +201,8 @@ export class T3MemoryEngine {
   }
 
   /** Queue background embeddings after a sync when new chats arrived (no-op for CLI engines). */
-  public afterSync(rep: SyncReport): void {
-    if (!this.backgroundEmbed) return;
-    const imported = Object.values(rep.sources).reduce((s, r) => s + r.imported, 0);
-    if (imported > 0 || rep.totals.withBody > this.db.getEmbeddingCount()) {
-      void this.scheduleEmbeddings();
-    }
+  public afterSync(_rep: SyncReport): void {
+    if (this.backgroundEmbed) void this.scheduleEmbeddings();
   }
 
   /**
@@ -244,10 +246,9 @@ export class T3MemoryEngine {
 
     const alwaysVec = opts.forceVectors || loadConfig().alwaysVectorSearch;
     if (!alwaysVec) {
-      const lexicalHits = this.db.searchConversations({ ...opts, queryVector: null });
-      if (isLexicalResultDecisive(opts.query, lexicalHits)) {
-        return lexicalHits;
-      }
+      const prepared = this.db.prepareHybridSearch(opts);
+      if (isLexicalResultDecisive(opts.query, prepared.hits)) return prepared.hits;
+      return prepared.finish(await embedQuery(opts.query));
     }
 
     const queryVector = await embedQuery(opts.query);
@@ -267,15 +268,18 @@ export class T3MemoryEngine {
   }
 
   /** Full sync that also records per-source fingerprints taken *before* syncing. */
-  private syncAllTracked(): SyncReport {
+  public syncAllTracked(): SyncReport {
     const fps = computeFingerprints();
     const rep = this.syncAll({ force: false });
     this.writeFingerprints(fps);
+    if (Object.values(rep.sources).every((r) => !r.errors.length)) {
+      sourceMonitor(this.db).recordFullSync(rep.startedAt);
+    }
     return rep;
   }
 
   /**
-   * Instant freshness: stat-only fingerprints (~1-5 ms) decide which agent sources changed since
+   * Instant freshness: stat-only fingerprints decide which agent sources changed since
    * their last sync, and only those are re-synced synchronously before the tool call answers.
    * Returns the sources that were re-synced.
    */
@@ -284,7 +288,12 @@ export class T3MemoryEngine {
     const prev = this.readFingerprints();
     const dirty = FINGERPRINT_SOURCES.filter((s) => prev[s] !== fps[s]);
     this.lastDirtySources = dirty;
-    if (dirty.length === 0) return dirty;
+    if (dirty.length === 0) {
+      // A metadata edit or a previous process exit can leave queued work
+      // without any change to the source files.
+      if (this.backgroundEmbed && !this.embedRun && this.db.hasPendingEmbeddings()) void this.scheduleEmbeddings();
+      return dirty;
+    }
     const rep = this.syncAll({ force: false, sources: dirty, includeExtras: false });
     const update: Partial<Record<FingerprintSource, string>> = {};
     for (const s of dirty) update[s] = fps[s];
@@ -303,7 +312,8 @@ export class T3MemoryEngine {
     const cfg = loadConfig();
     const now = Date.now();
 
-    if (blocking || this.db.getStats().withBody === 0) {
+    const monitor = sourceMonitor(this.db);
+    if (blocking || !this.db.hasReadableConversation()) {
       if (now - this.lastAutoSyncAt < cfg.autoSyncMinIntervalMs && !blocking) return;
       try {
         this.afterSync(this.syncAllTracked());
@@ -315,7 +325,7 @@ export class T3MemoryEngine {
       return;
     }
 
-    if (now - this.lastDirtyCheckAt >= cfg.freshCheckMinIntervalMs) {
+    if (monitor.changed() || now - this.lastDirtyCheckAt >= cfg.freshCheckMinIntervalMs) {
       this.lastDirtyCheckAt = now;
       try {
         this.syncDirtySources();
@@ -325,16 +335,29 @@ export class T3MemoryEngine {
     }
 
     if (now - this.lastAutoSyncAt < cfg.autoSyncMinIntervalMs) return;
-    if (this.backgroundSyncScheduled) return;
+    if (this.backgroundSyncScheduled || monitor.recentFullSync(now, cfg.autoSyncMinIntervalMs)) return;
     this.backgroundSyncScheduled = true;
     this.lastAutoSyncAt = now;
-    setImmediate(() => {
+    setImmediate(async () => {
+      let claimed = false;
       try {
-        this.afterSync(this.syncAllTracked());
+        claimed = monitor.claimFullSync(Date.now(), cfg.autoSyncMinIntervalMs);
+        if (!claimed) return;
+        const worker = process.env.T3MEMORY_MCP_SERVER === '1' && !this.db.encrypted && resolveWorkerPath();
+        let rep: SyncReport | undefined;
+        if (worker) {
+          try {
+            rep = await runWorker<SyncReport>(worker, { dbPath: this.db.dbPath, scan: true });
+          } catch {
+            // A missing or unsupported worker must not disable reconciliation.
+          }
+        }
+        this.afterSync(rep ?? this.syncAllTracked());
         if (this.backgroundEmbed) maybeRunMemoryMaintenance(this.db, cfg.autoMaintainHours);
       } catch {
-        // non-fatal
+        // A later request will retry a failed scan.
       } finally {
+        if (claimed) monitor.releaseFullSync();
         this.backgroundSyncScheduled = false;
       }
     });
@@ -402,7 +425,7 @@ export class T3MemoryEngine {
   }
 }
 
-function resolveEmbedWorkerPath(): string | null {
+function resolveWorkerPath(): string | null {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const candidate = path.join(dir, 'embed-worker.mjs');
@@ -412,17 +435,17 @@ function resolveEmbedWorkerPath(): string | null {
   }
 }
 
-function runEmbedWorker(workerPath: string, dbPath: string): Promise<EmbedSyncReport> {
+function runWorker<T>(workerPath: string, workerData: { dbPath: string; lease?: string; scan?: boolean }): Promise<T> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerPath, {
-      workerData: { dbPath },
-      env: process.env,
+      workerData,
+      env: { ...process.env, T3MEMORY_PARENT_BIN: process.argv[1] ?? '' },
     });
     let settled = false;
-    worker.once('message', (msg: { ok?: boolean; report?: EmbedSyncReport; error?: string }) => {
+    worker.once('message', (msg: { ok?: boolean; report?: T; error?: string }) => {
       settled = true;
       if (msg?.ok && msg.report) resolve(msg.report);
-      else reject(new Error(msg?.error || 'embed worker failed'));
+      else reject(new Error(msg?.error || 'background worker failed'));
     });
     worker.once('error', (err) => {
       if (!settled) {
@@ -433,7 +456,7 @@ function runEmbedWorker(workerPath: string, dbPath: string): Promise<EmbedSyncRe
     worker.once('exit', (code) => {
       if (!settled) {
         settled = true;
-        reject(new Error(`embed worker exited with code ${code}`));
+        reject(new Error(`background worker exited with code ${code}`));
       }
     });
   });

@@ -75,6 +75,23 @@ export async function startEmbedDaemon(opts?: {
     resolveClosed = r;
   });
 
+  // A single inference at a time bounds CPU use. Allow interactive queries
+  // to run before the next document, without preempting an active request.
+  const queries: Array<() => void> = [];
+  const documents: Array<() => void> = [];
+  let busy = false;
+  const infer = async (text: string, model: string, document: boolean) => {
+    if (busy) await new Promise<void>((resolve) => (document ? documents : queries).push(resolve));
+    busy = true;
+    try {
+      return await (document ? embedDocumentInProcess(text, model) : embedQueryInProcess(text, model));
+    } finally {
+      const next = queries.shift() ?? documents.shift();
+      if (next) next();
+      else busy = false;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization;
     if (auth !== `Bearer ${token}`) {
@@ -109,10 +126,7 @@ export async function startEmbedDaemon(opts?: {
         };
         const text = typeof body.text === 'string' ? body.text : '';
         const model = typeof body.model === 'string' ? body.model : DEFAULT_EMBED_MODEL;
-        const vec =
-          body.mode === 'document'
-            ? await embedDocumentInProcess(text, model)
-            : await embedQueryInProcess(text, model);
+        const vec = await infer(text, model, body.mode === 'document');
         if (!vec) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'embedder unavailable' }));
@@ -228,31 +242,52 @@ export async function stopRunningEmbedDaemon(): Promise<boolean> {
   }
 }
 
-let spawnAttempted = false;
+let starting: Promise<boolean> | undefined;
 
 /** Best-effort spawn of a detached shared embed-daemon when running inside an MCP server. */
 export async function maybeEnsureSharedDaemon(): Promise<boolean> {
   if (process.env.T3MEMORY_DISABLE_EMBED_DAEMON === '1') return false;
   if (readEmbedDaemonInfo()) return true;
-  if (spawnAttempted) return false;
-  spawnAttempted = true;
-  const binScript = process.argv[1];
+  starting ??= startSharedDaemon().finally(() => { starting = undefined; });
+  return starting;
+}
+
+async function startSharedDaemon(): Promise<boolean> {
+  // Worker threads have a different argv[1] than their parent MCP server.
+  const binScript = process.env.T3MEMORY_EMBED_WORKER === '1'
+    ? process.env.T3MEMORY_PARENT_BIN : process.argv[1];
   if (!binScript || !fs.existsSync(binScript)) return false;
+  const lock = getEmbedDaemonInfoPath() + '.starting';
+  let owner = false;
   try {
-    const child = spawn(process.execPath, [binScript, 'embed-daemon'], {
-      env: { ...process.env, T3MEMORY_IS_EMBED_DAEMON: '1', T3MEMORY_QUIET: '1' },
-      detached: true,
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    child.unref();
+    ensureDataDir();
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+      owner = true;
+    } catch {
+      if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) fs.unlinkSync(lock);
+    }
+    if (readEmbedDaemonInfo()) return true;
+    if (owner) {
+      const child = spawn(process.execPath, [binScript, 'embed-daemon'], {
+        env: { ...process.env, T3MEMORY_IS_EMBED_DAEMON: '1', T3MEMORY_QUIET: '1' },
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
     // Wait up to 800ms for daemon to publish its loopback port
     for (let i = 0; i < 16; i++) {
       await new Promise((r) => setTimeout(r, 50));
       if (readEmbedDaemonInfo()) return true;
     }
   } catch {
-    // fall back to in-process
+    // Fall back to in-process inference.
+  } finally {
+    if (owner) {
+      try { fs.unlinkSync(lock); } catch { /* lock already removed */ }
+    }
   }
   return false;
 }

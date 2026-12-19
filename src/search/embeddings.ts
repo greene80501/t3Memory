@@ -217,6 +217,15 @@ export async function embedDocument(text: string, modelName = DEFAULT_EMBED_MODE
   return embedDocumentInProcess(text, modelName);
 }
 
+// Both indexing builders already cap their output at 1600 characters. The
+// document endpoint preserves these inputs without the query prefix.
+export async function embedBackgroundDocument(text: string, model: string): Promise<Float32Array | null> {
+  if (model === DEFAULT_EMBED_MODEL && text.length <= 1600) return embedDocument(text, model);
+  const ext = await getLocalEmbedder(model);
+  if (!ext) return null;
+  return (await ext(text, { pooling: 'mean', normalize: true })).data;
+}
+
 /**
  * Build the semantic text representation of a conversation for embedding:
  * title + summary + workspace + files + key user turns + final assistant outcome.
@@ -305,77 +314,101 @@ export interface EmbedSyncReport {
  */
 export async function syncConversationEmbeddings(
   db: T3MemoryDatabase,
-  opts?: { force?: boolean; model?: string },
+  opts?: { force?: boolean; model?: string; lease?: string },
 ): Promise<EmbedSyncReport> {
   const started = Date.now();
   const model = opts?.model ?? DEFAULT_EMBED_MODEL;
-  const ext = await getLocalEmbedder(model);
-  if (!ext) {
-    return {
-      model,
-      totalEligible: 0,
-      embedded: 0,
-      skipped: 0,
-      chunksEmbedded: 0,
-      durationMs: Date.now() - started,
-      error: loadFailedReason || 'Local embedder disabled or unavailable',
-    };
-  }
-
-  const convs: ConversationRow[] = [];
-  for (let offset = 0; ; offset += 1000) {
-    const page = db.listConversations({ limit: 1000, offset, includeCatalogOnly: false });
-    convs.push(...page);
-    if (page.length < 1000) break;
-  }
-  const existingHashes = db.getEmbeddingHashes(model);
+  const totalEligible = db.countEmbeddingCandidates();
   let embedded = 0;
-  let skipped = 0;
   let chunksEmbedded = 0;
-
-  for (const conv of convs) {
-    const text = buildConversationEmbedText(db, conv);
-    const hash = hashEmbedText(text);
-    if (!opts?.force && existingHashes.get(conv.id) === hash) {
-      skipped++;
-    } else {
-      const out = await ext(text, { pooling: 'mean', normalize: true });
-      db.saveEmbedding(conv.id, model, hash, new Float32Array(out.data));
-      embedded++;
-      await new Promise<void>((r) => setImmediate(r));
+  const report = (error?: string): EmbedSyncReport => ({
+    model, totalEligible, embedded, skipped: Math.max(0, totalEligible - embedded), chunksEmbedded,
+    durationMs: Date.now() - started, ...(error ? { error } : {}),
+  });
+  if (!opts?.lease && !opts?.force && !db.hasPendingEmbeddings(model)) return report();
+  const owner = opts?.lease ?? db.acquireEmbeddingLease();
+  if (!owner) return report('Another embedding pass is running');
+  let lostLease = false;
+  const heartbeat = setInterval(() => {
+    try {
+      db.renewEmbeddingLease(owner);
+    } catch {
+      lostLease = true;
     }
-
-    if (conv.messageCount > CHUNK_MIN_MESSAGES) {
-      const chunks = buildConversationChunks(db.getDialogue(conv.id));
-      const hashes = chunks.map((c) => hashEmbedText(c.text));
-      const prev = db.getChunkHashes(conv.id, model);
-      if (!opts?.force && prev.length === hashes.length && prev.every((h, i) => h === hashes[i])) continue;
-      // Re-embed only windows whose text changed (appending to a thread touches the last window).
-      const reuse = new Map(prev.map((h, i) => [h, i]));
-      const prevVecs = reuse.size > 0 && !opts?.force ? db.getChunkVectors(conv.id) : [];
-      const saved: Array<{ startOrdinal: number; endOrdinal: number; textHash: string; vector: Float32Array }> = [];
-      for (let i = 0; i < chunks.length; i++) {
-        const idx = reuse.get(hashes[i]);
-        let vec = idx !== undefined ? prevVecs[idx] : undefined;
-        if (!vec) {
-          const out = await ext(chunks[i].text, { pooling: 'mean', normalize: true });
-          vec = new Float32Array(out.data);
-          chunksEmbedded++;
-        }
-        saved.push({ startOrdinal: chunks[i].startOrdinal, endOrdinal: chunks[i].endOrdinal, textHash: hashes[i], vector: vec });
-      }
-      db.saveChunkEmbeddings(conv.id, model, saved);
-    }
-  }
-
-  return {
-    model,
-    totalEligible: convs.length,
-    embedded,
-    skipped,
-    chunksEmbedded,
-    durationMs: Date.now() - started,
+  }, 20_000);
+  heartbeat.unref();
+  const infer = async (text: string) => {
+    if (lostLease) throw new Error('Embedding lease lost');
+    if (process.env.T3MEMORY_EMBED_WORKER === '1') return embedBackgroundDocument(text, model);
+    const ext = await getLocalEmbedder(model);
+    if (!ext) return null;
+    const out = await ext(text, { pooling: 'mean', normalize: true });
+    return new Float32Array(out.data);
   };
+  const disabled = () => report(loadFailedReason || 'Local embedder disabled or unavailable');
+  try {
+    db.prepareEmbeddingQueue(owner, model, !!opts?.force);
+    while (true) {
+      if (lostLease) throw new Error('Embedding lease lost');
+      const jobs = db.nextEmbeddingBatch(owner, model);
+      if (!jobs.length) return report();
+      const unchanged: Array<[string, string]> = [];
+      for (const job of jobs) {
+        const conv = db.getConversation(job.id);
+        if (!conv) continue; // Forget cascades to the queue.
+        const text = buildConversationEmbedText(db, conv);
+        const hash = hashEmbedText(text);
+        const changed = opts?.force || job.hash !== hash;
+        const vector = changed ? await infer(text) : null;
+        if (changed && !vector) return disabled();
+
+        let saved: Array<{ startOrdinal: number; endOrdinal: number; textHash: string; vector: Float32Array }> | undefined;
+        let computed = 0;
+        if (conv.messageCount > CHUNK_MIN_MESSAGES) {
+          const chunks = buildConversationChunks(db.getDialogue(conv.id));
+          const hashes = chunks.map((c) => hashEmbedText(c.text));
+          const prev = db.getChunkHashes(conv.id, model);
+          if (opts?.force || prev.length !== hashes.length || prev.some((h, i) => h !== hashes[i])) {
+            const reuse = new Map(prev.map((h, i) => [h, i]));
+            const prevVecs = reuse.size > 0 && !opts?.force ? db.getChunkVectors(conv.id) : [];
+            saved = [];
+            for (let i = 0; i < chunks.length; i++) {
+              const idx = reuse.get(hashes[i]);
+              let vec = idx !== undefined ? prevVecs[idx] : undefined;
+              if (!vec) {
+                const out = await infer(chunks[i].text);
+                if (!out) return disabled();
+                vec = out;
+                computed++;
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              saved.push({ startOrdinal: chunks[i].startOrdinal, endOrdinal: chunks[i].endOrdinal, textHash: hashes[i], vector: vec });
+            }
+          }
+        }
+        if (!vector && !saved) {
+          unchanged.push([job.id, job.revision]);
+          continue;
+        }
+        // All input writes change the revision. Never publish a stale inference result.
+        if (db.commitEmbeddingJob(owner, job.id, job.revision, () => {
+          if (vector) db.saveEmbedding(conv.id, model, hash, vector);
+          if (saved) db.saveChunkEmbeddings(conv.id, model, saved);
+        })) {
+          if (vector) embedded++;
+          chunksEmbedded += computed;
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (unchanged.length) {
+        db.acknowledgeUnchanged(owner, unchanged);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+  } finally {
+    clearInterval(heartbeat);
+    db.releaseEmbeddingLease(owner);
+  }
 }
 
 export interface QuantizedVector {

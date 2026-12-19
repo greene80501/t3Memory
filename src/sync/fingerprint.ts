@@ -1,9 +1,11 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 import { discoverAntigravityRoots } from '../adapters/antigravity.js';
 import { appDataDir } from '../adapters/common.js';
-import { getDefaultAgentPaths } from '../shared/config.js';
+import { getDefaultAgentPaths, loadConfig } from '../shared/config.js';
 import type { AgentSource } from '../shared/types.js';
 
 /**
@@ -46,7 +48,11 @@ class Acc {
   private parts: string[] = [];
   file(p: string): void {
     try {
-      const st = fs.statSync(p);
+      const st = fs.statSync(p, { throwIfNoEntry: false });
+      if (!st) {
+        this.parts.push('-');
+        return;
+      }
       this.parts.push(`${Math.round(st.mtimeMs)}:${st.size}`);
     } catch {
       this.parts.push('-');
@@ -255,4 +261,125 @@ export function computeFingerprints(): Record<FingerprintSource, string> {
   const out = {} as Record<FingerprintSource, string>;
   for (const s of FINGERPRINT_SOURCES) out[s] = computeSourceFingerprint(s);
   return out;
+}
+
+type MonitorDatabase = Pick<import('../db/database.js').T3MemoryDatabase,
+  'getMeta' | 'setMeta' | 'claimPeriodicScan' | 'releasePeriodicScan'>;
+
+const monitors = new WeakMap<MonitorDatabase, SourceMonitor>();
+
+/** Share completed periodic scans only between clients indexing the same sources.
+ * Never use this timestamp to skip a foreground fingerprint check.
+ */
+function fullSyncKey(): string {
+  const cfg = loadConfig();
+  const scope = [
+    getDefaultAgentPaths(), appDataDir(), process.env.AIDER_HISTORY_PATHS,
+    cfg.extraSources, cfg.exclude, cfg.includeSubagents, cfg.maxStoredMessageChars,
+  ];
+  return 'last_full_sync:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+}
+
+class SourceMonitor {
+  private readonly watchers: fs.FSWatcher[] = [];
+  private pending = false;
+  private lastHint = 0;
+  private claim?: { key: string; token: string };
+
+  constructor(private readonly db: MonitorDatabase) {
+    if (!isMainThread || process.env.T3MEMORY_MCP_SERVER !== '1') return;
+    const p = getDefaultAgentPaths();
+    // Linux recursive watches allocate one handle per subdirectory. Use a
+    // shallow hint there and keep regular verification on every platform.
+    const recursive = process.platform === 'win32' || process.platform === 'darwin';
+    const roots = [
+      path.join(p.claudeDir, 'projects'),
+      ...discoverAntigravityRoots(p.t3Dir, p.geminiDir).map((root) => path.join(root, 'brain')),
+    ];
+    for (const dir of roots) {
+      try {
+        // Normalize Windows short paths before libuv matches native change events.
+        const watcher = fs.watch(fs.realpathSync.native(dir), { persistent: false, recursive }, (kind, file) => {
+          if (!file || kind === 'rename' || file.endsWith('.jsonl')) this.pending = true;
+        });
+        watcher.on('error', () => {
+          watcher.close();
+          this.pending = true;
+        });
+        this.watchers.push(watcher);
+      } catch {
+        // Missing paths, unsupported filesystems and watch limits use polling.
+      }
+    }
+  }
+
+  changed(): boolean {
+    if (!this.pending) return false;
+    const now = Date.now();
+    // Coalesce bursts of transcript writes into at most two extra checks per second.
+    if (now - this.lastHint < 500) return false;
+    this.pending = false;
+    this.lastHint = now;
+    return true;
+  }
+
+  recentFullSync(now: number, interval: number): boolean {
+    try {
+      const last = Number(this.db.getMeta(fullSyncKey()));
+      return last > 0 && now >= last && now - last < interval;
+    } catch {
+      return false;
+    }
+  }
+
+  claimFullSync(now: number, interval: number): boolean {
+    if (this.claim || this.recentFullSync(now, interval)) return false;
+    const key = 'lease:' + fullSyncKey();
+    const token = String(now + 120_000) + ':' + randomUUID();
+    if (!this.db.claimPeriodicScan(key, token, now)) return false;
+    this.claim = { key, token };
+    // Another client can finish between the initial read and the claim.
+    if (this.recentFullSync(Date.now(), interval)) {
+      this.releaseFullSync();
+      return false;
+    }
+    return true;
+  }
+
+  releaseFullSync(): void {
+    if (!this.claim) return;
+    const { key, token } = this.claim;
+    this.claim = undefined;
+    try {
+      this.db.releasePeriodicScan(key, token);
+    } catch {
+      // A process exit or busy database leaves a bounded lease.
+    }
+  }
+
+  recordFullSync(startedAt: number): void {
+    try {
+      this.db.setMeta(fullSyncKey(), String(startedAt));
+    } catch {
+      // A busy database can cause a redundant scan, never a missed scan.
+    }
+  }
+
+  close(): void {
+    for (const watcher of this.watchers) watcher.close();
+  }
+}
+
+export function sourceMonitor(db: MonitorDatabase): SourceMonitor {
+  let monitor = monitors.get(db);
+  if (!monitor) {
+    monitor = new SourceMonitor(db);
+    monitors.set(db, monitor);
+  }
+  return monitor;
+}
+
+export function closeSourceMonitor(db: MonitorDatabase): void {
+  monitors.get(db)?.close();
+  monitors.delete(db);
 }

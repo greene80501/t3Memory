@@ -1,3 +1,4 @@
+import { closeSourceMonitor } from '../sync/fingerprint.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -607,6 +608,7 @@ export async function startMcpServer(): Promise<void> {
   const transport = new StdioServerTransport();
 
   const cleanup = () => {
+    closeSourceMonitor(db);
     db.close();
   };
   process.once('SIGINT', () => {

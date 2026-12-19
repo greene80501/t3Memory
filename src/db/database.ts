@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_EMBED_MODEL,
   decodeVectorToFloat32,
   decodeVectorToQuantized,
   dotProductQuantized,
@@ -41,6 +42,11 @@ import type {
 } from '../shared/types.js';
 
 const SCHEMA_VERSION = 2;
+
+function addRrf(scores: Map<string, number>, id: string, rank: number, weight: number): void {
+  const RRF_K = 40;
+  scores.set(id, (scores.get(id) ?? 0) + weight / (RRF_K + rank + 1));
+}
 
 export interface ListOptions {
   source?: AgentSource;
@@ -163,6 +169,7 @@ export class T3MemoryDatabase {
   private readonly db: DatabaseSync;
   private vaultSession: VaultSession | null = null;
   private closed = false;
+  private cacheDataVersion?: number;
   private vocabCache: Set<string> | null = null;
   private embeddingCache: Map<string, QuantizedVector> | null = null;
   private chunkCache: Map<string, ChunkVector[]> | null = null;
@@ -386,6 +393,7 @@ export class T3MemoryDatabase {
       this.rescrubSecrets();
     }
     this.compactVectorsToInt8();
+    this.initEmbeddingQueue();
   }
 
   /** One-time conversion of legacy Float32 vector blobs to 4x smaller Int8 quantized blobs. */
@@ -934,6 +942,19 @@ export class T3MemoryDatabase {
       .run(sourceKey, Math.round(mtimeMs), Math.round(sizeBytes), Date.now());
   }
 
+  /** Atomic claim for periodic source reconciliation. SQLite reads the leading
+   * expiry timestamp as an integer. The suffix distinguishes successive owners. */
+  public claimPeriodicScan(key: string, token: string, now: number): boolean {
+    return this.db.prepare(
+      'INSERT INTO meta_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value ' +
+      'WHERE CAST(meta_kv.value AS INTEGER) <= ?',
+    ).run(key, token, now).changes === 1;
+  }
+
+  public releasePeriodicScan(key: string, token: string): void {
+    this.db.prepare('DELETE FROM meta_kv WHERE key = ? AND value = ?').run(key, token);
+  }
+
   public getMeta(key: string): string | null {
     const row = this.db.prepare('SELECT value FROM meta_kv WHERE key = ?').get(key) as { value: string } | undefined;
     return row ? String(row.value) : null;
@@ -1291,6 +1312,141 @@ export class T3MemoryDatabase {
     }
   }
 
+  // Imports replace messages in the same transaction as their conversation upsert.
+  // In-place maintenance edits messages directly, so they have their own trigger.
+  private initEmbeddingQueue(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS embedding_queue (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        revision TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS embedding_lease (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        owner TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_embedding_eligible ON conversations(updated_at DESC, created_at DESC)
+        WHERE has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL;
+      CREATE TRIGGER IF NOT EXISTS embedding_insert AFTER INSERT ON conversations
+        WHEN NEW.has_body = 1 AND NEW.is_subagent = 0 AND NEW.mirror_of IS NULL
+        BEGIN
+          INSERT INTO embedding_queue VALUES (NEW.id, hex(randomblob(16)));
+        END;
+      CREATE TRIGGER IF NOT EXISTS embedding_update AFTER UPDATE OF title, clean_title, summary,
+        clean_summary, workspace, files_touched_json, has_body, is_subagent, mirror_of, message_count ON conversations
+        BEGIN
+          DELETE FROM embedding_queue WHERE conversation_id = NEW.id;
+          INSERT INTO embedding_queue SELECT NEW.id, hex(randomblob(16))
+            WHERE NEW.has_body = 1 AND NEW.is_subagent = 0 AND NEW.mirror_of IS NULL;
+        END;
+      CREATE TRIGGER IF NOT EXISTS embedding_message_update AFTER UPDATE OF content, role, ordinal ON messages
+        BEGIN
+          INSERT INTO embedding_queue SELECT id, hex(randomblob(16)) FROM conversations
+            WHERE id = NEW.conversation_id AND has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL
+            ON CONFLICT(conversation_id) DO UPDATE SET revision = excluded.revision;
+        END;
+      CREATE TRIGGER IF NOT EXISTS embedding_missing AFTER DELETE ON embeddings
+        BEGIN
+          INSERT INTO embedding_queue SELECT id, hex(randomblob(16)) FROM conversations
+            WHERE id = OLD.conversation_id AND has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL
+            ON CONFLICT(conversation_id) DO UPDATE SET revision = excluded.revision;
+        END;
+    `);
+  }
+
+  public hasPendingEmbeddings(model = DEFAULT_EMBED_MODEL): boolean {
+    // Bump the prefix whenever the input builders or chunking rules change.
+    return this.getMeta('embedding_inputs') !== `1:${model}` ||
+      !!this.db.prepare('SELECT 1 FROM embedding_queue LIMIT 1').get();
+  }
+
+  public countEmbeddingCandidates(): number {
+    return Number(this.db.prepare(
+      'SELECT count(*) AS n FROM conversations WHERE has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL',
+    ).get()?.n);
+  }
+
+  public acquireEmbeddingLease(): string | null {
+    const now = Date.now();
+    const row = this.db.prepare(`
+      INSERT INTO embedding_lease VALUES (1, hex(randomblob(16)), ?)
+      ON CONFLICT(singleton) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+      WHERE expires_at <= ? RETURNING owner
+    `).get(now + 60_000, now);
+    return row ? String(row.owner) : null;
+  }
+
+  public renewEmbeddingLease(owner: string): void {
+    const result = this.db.prepare('UPDATE embedding_lease SET expires_at = ? WHERE owner = ?')
+      .run(Date.now() + 60_000, owner);
+    if (!result.changes) throw new Error('Embedding lease lost');
+  }
+
+  public releaseEmbeddingLease(owner: string): void {
+    this.db.prepare('DELETE FROM embedding_lease WHERE owner = ?').run(owner);
+  }
+
+  public prepareEmbeddingQueue(owner: string, model: string, force: boolean): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.renewEmbeddingLease(owner);
+      if (force || this.getMeta('embedding_inputs') !== `1:${model}`) {
+        this.db.exec(`
+          DELETE FROM embedding_queue;
+          INSERT INTO embedding_queue SELECT id, hex(randomblob(16)) FROM conversations
+            WHERE has_body = 1 AND is_subagent = 0 AND mirror_of IS NULL
+            ORDER BY updated_at DESC, created_at DESC;
+        `);
+        this.setMeta('embedding_inputs', `1:${model}`);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public nextEmbeddingBatch(owner: string, model: string): Array<{id: string; revision: string; hash: string | null}> {
+    const rows = this.db.prepare(`
+      SELECT q.conversation_id AS id, q.revision, e.text_hash AS hash
+      FROM embedding_queue q LEFT JOIN embeddings e ON e.conversation_id = q.conversation_id AND e.model = ?
+      ORDER BY q.rowid LIMIT 64
+    `).all(model) as Array<{id: string; revision: string; hash: string | null}>;
+    if (rows.length) return rows;
+    // Another process may enqueue just as we finish. Release only if still empty.
+    const released = this.db.prepare(
+      'DELETE FROM embedding_lease WHERE owner = ? AND NOT EXISTS (SELECT 1 FROM embedding_queue)',
+    ).run(owner);
+    if (released.changes) return [];
+    this.renewEmbeddingLease(owner);
+    return this.nextEmbeddingBatch(owner, model);
+  }
+
+  // A migration can verify thousands of unchanged rows. Acknowledge them
+  // together, but never delete a revision added while the batch was read.
+  public acknowledgeUnchanged(owner: string, revisions: Array<[string, string]>): void {
+    this.db.prepare(`
+      DELETE FROM embedding_queue WHERE (conversation_id, revision) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))
+        AND EXISTS (SELECT 1 FROM embedding_lease WHERE owner = ?)
+    `).run(JSON.stringify(revisions), owner);
+  }
+
+  public commitEmbeddingJob(owner: string, id: string, revision: string, save: () => void): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const job = this.db.prepare(`
+        DELETE FROM embedding_queue WHERE conversation_id = ? AND revision = ?
+        AND EXISTS (SELECT 1 FROM embedding_lease WHERE owner = ?)
+      `).run(id, revision, owner);
+      if (job.changes) save();
+      this.db.exec('COMMIT');
+      return !!job.changes;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   // --- Embeddings Persistence ---
 
   public saveEmbedding(conversationId: string, model: string, textHash: string, vector: Float32Array): void {
@@ -1333,7 +1489,7 @@ export class T3MemoryDatabase {
     model: string,
     chunks: Array<{ startOrdinal: number; endOrdinal: number; textHash: string; vector: Float32Array }>,
   ): void {
-    this.db.exec('BEGIN IMMEDIATE');
+    this.db.exec('SAVEPOINT chunk_write');
     try {
       this.db.prepare('DELETE FROM chunk_embeddings WHERE conversation_id = ?').run(conversationId);
       const ins = this.db.prepare(
@@ -1351,9 +1507,9 @@ export class T3MemoryDatabase {
           quantizeVectorInt8(c.vector),
         );
       });
-      this.db.exec('COMMIT');
+      this.db.exec('RELEASE chunk_write');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      this.db.exec('ROLLBACK TO chunk_write; RELEASE chunk_write');
       throw err;
     }
     this.chunkCache = null;
@@ -1373,6 +1529,7 @@ export class T3MemoryDatabase {
   }
 
   private getChunksInMemory(): Map<string, ChunkVector[]> {
+    this.refreshSearchCaches();
     if (this.chunkCache) return this.chunkCache;
     const map = new Map<string, ChunkVector[]>();
     const rows = this.db
@@ -1447,6 +1604,22 @@ export class T3MemoryDatabase {
     ).map((r) => ({ ordinal: Number(r.ordinal), role: String(r.role), content: String(r.content) }));
   }
 
+  // PRAGMA data_version changes on commits by other connections, including the embed worker.
+  private refreshSearchCaches(): number {
+    const { data_version } = this.db.prepare('PRAGMA data_version').get() as { data_version: number };
+    if (this.cacheDataVersion !== data_version) {
+      this.invalidateVectorCaches();
+      this.vocabCache = null;
+      this.cacheDataVersion = data_version;
+    }
+    return data_version;
+  }
+
+  private searchRevision(): string {
+    const { changes } = this.db.prepare('SELECT total_changes() AS changes').get() as { changes: number };
+    return this.refreshSearchCaches() + '/' + changes;
+  }
+
   public invalidateVectorCaches(): void {
     this.embeddingCache = null;
     this.chunkCache = null;
@@ -1458,6 +1631,7 @@ export class T3MemoryDatabase {
   }
 
   private getEmbeddingsInMemory(): Map<string, QuantizedVector> {
+    this.refreshSearchCaches();
     if (this.embeddingCache) return this.embeddingCache;
     const map = new Map<string, QuantizedVector>();
     const rows = this.db
@@ -1562,38 +1736,36 @@ export class T3MemoryDatabase {
         created_at: number;
       }>;
 
-    const turns: OutlineEntry[] = [];
+    // Sample user positions first. Only selected previews need redaction and sentence parsing.
+    const positions: number[] = [];
     for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      if (r.role === 'user') {
-        const nextAsst = rows[i + 1]?.role === 'assistant' ? rows[i + 1] : null;
-        turns.push({
-          ordinal: Number(r.ordinal),
-          createdAt: Number(r.created_at),
-          userPreview: firstMeaningfulSentence(redactSecrets(String(r.content)), 95) || truncate(redactSecrets(String(r.content)), 95),
-          replyPreview: nextAsst
-            ? firstMeaningfulSentence(redactSecrets(String(nextAsst.content)), 95)
-            : '',
-          tools: nextAsst?.tool_summary ? truncate(redactSecrets(String(nextAsst.tool_summary)), 60) : null,
-        });
+      if (rows[i].role === 'user') positions.push(i);
+    }
+    let selected = positions;
+    if (positions.length > maxTurns) {
+      const head = Math.ceil(maxTurns * 0.4);
+      const tail = Math.floor(maxTurns * 0.45);
+      const middle = maxTurns - head - tail;
+      selected = positions.slice(0, head);
+      for (let k = 0; k < middle; k++) {
+        const idx = head + Math.floor(((k + 0.5) * (positions.length - tail - head)) / middle);
+        if (positions[idx] !== undefined) selected.push(positions[idx]);
       }
+      selected.push(...positions.slice(positions.length - tail));
     }
 
-    if (turns.length <= maxTurns) return turns;
-    // Sample evenly across start, middle, and end so the whole arc of mega-threads is visible
-    const headCount = Math.ceil(maxTurns * 0.4);
-    const tailCount = Math.floor(maxTurns * 0.45);
-    const midCount = maxTurns - headCount - tailCount;
-    const head = turns.slice(0, headCount);
-    const tail = turns.slice(turns.length - tailCount);
-    const mid: OutlineEntry[] = [];
-    const midStart = headCount;
-    const midEnd = turns.length - tailCount;
-    for (let k = 0; k < midCount; k++) {
-      const idx = midStart + Math.floor(((k + 0.5) * (midEnd - midStart)) / midCount);
-      if (turns[idx]) mid.push(turns[idx]);
-    }
-    return [...head, ...mid, ...tail];
+    return selected.map((i) => {
+      const r = rows[i];
+      const nextAsst = rows[i + 1]?.role === 'assistant' ? rows[i + 1] : null;
+      const userText = redactSecrets(String(r.content));
+      return {
+        ordinal: Number(r.ordinal),
+        createdAt: Number(r.created_at),
+        userPreview: firstMeaningfulSentence(userText, 95) || truncate(userText, 95),
+        replyPreview: nextAsst ? firstMeaningfulSentence(redactSecrets(String(nextAsst.content)), 95) : '',
+        tools: nextAsst?.tool_summary ? truncate(redactSecrets(String(nextAsst.tool_summary)), 60) : null,
+      };
+    });
   }
 
   public findBestOrdinalInConversation(conversationId: string, focusQuery: string): number | null {
@@ -1721,6 +1893,7 @@ export class T3MemoryDatabase {
   // --- Ultra-Fast Multi-Channel Hybrid RRF Search (FTS5 + Fuzzy + Concept + Optional Local ONNX Vectors) ---
 
   private getMetaVocabulary(): Set<string> {
+    this.refreshSearchCaches();
     if (this.vocabCache) return this.vocabCache;
     const vocab = new Set<string>();
     const rows = this.db
@@ -1735,7 +1908,24 @@ export class T3MemoryDatabase {
     return vocab;
   }
 
+  /** Hold lexical scores only for the duration of this query's asynchronous embedding. */
+  public prepareHybridSearch(options: SearchOptions) {
+    const opts = { ...options, queryVector: null };
+    const revision = this.searchRevision();
+    const state: { lexical?: ReturnType<T3MemoryDatabase['rankLexical']> } = {};
+    const hits = this.runSearch(opts, state);
+    return {
+      hits,
+      finish: (queryVector: Float32Array | null) =>
+        this.runSearch({ ...opts, queryVector }, revision === this.searchRevision() ? state : undefined),
+    };
+  }
+
   public searchConversations(opts: SearchOptions): SearchHit[] {
+    return this.runSearch(opts);
+  }
+
+  private runSearch(opts: SearchOptions, state?: { lexical?: ReturnType<T3MemoryDatabase['rankLexical']> }): SearchHit[] {
     const rawQuery = opts.query.trim();
     if (!rawQuery) {
       return this.listConversations({
@@ -1756,21 +1946,15 @@ export class T3MemoryDatabase {
     if (fileIds && fileIds.size === 0) return [];
     opts = { ...opts, allowedIds: fileIds };
     const parsed = parseSearchQuery(rawQuery);
-    const hits = this.runHybridRrfSearch(parsed, opts, limit);
-    if (hits.length === 0) {
-      return this.runSubstringFallback(rawQuery, opts, limit);
-    }
-    return hits;
+    const { phrases, terms } = parsed;
+    if (!phrases.length && !terms.length && !opts.queryVector) return this.runSubstringFallback(rawQuery, opts, limit);
+    const lexical = state?.lexical ?? this.rankLexical(parsed);
+    if (state) state.lexical = lexical;
+    const hits = this.runHybridRrfSearch(parsed, opts, limit, lexical);
+    return hits.length ? hits : this.runSubstringFallback(rawQuery, opts, limit);
   }
 
-  private runHybridRrfSearch(
-    parsed: ReturnType<typeof parseSearchQuery>,
-    opts: SearchOptions,
-    limit: number,
-  ): SearchHit[] {
-    const { phrases, terms } = parsed;
-    if (phrases.length === 0 && terms.length === 0 && !opts.queryVector) return [];
-
+  private rankLexical({ phrases, terms }: ReturnType<typeof parseSearchQuery>) {
     const strictExpr = buildFtsExprFromTerms(phrases, terms, 'AND');
     const relaxedExpr = buildFtsExprFromTerms(phrases, terms, 'OR');
 
@@ -1799,12 +1983,7 @@ export class T3MemoryDatabase {
         ? buildFtsExprFromTerms([], [...terms, ...fuzzyTerms, ...conceptTerms], 'OR')
         : '';
 
-    const RRF_K = 40;
     const rrfScores = new Map<string, number>();
-    const addRrf = (convId: string, rankZeroBased: number, weight: number) => {
-      const contrib = weight / (RRF_K + rankZeroBased + 1);
-      rrfScores.set(convId, (rrfScores.get(convId) ?? 0) + contrib);
-    };
 
     const runMetaChannel = (expr: string, weight: number, maxRows = 50) => {
       if (!expr) return;
@@ -1819,7 +1998,7 @@ export class T3MemoryDatabase {
              LIMIT ?`,
           )
           .all(expr, maxRows) as Array<{ conversation_id: string }>;
-        rows.forEach((r, idx) => addRrf(String(r.conversation_id), idx, weight));
+        rows.forEach((r, idx) => addRrf(rrfScores, String(r.conversation_id), idx, weight));
       } catch {
         // ignore FTS syntax edge cases
       }
@@ -1845,7 +2024,7 @@ export class T3MemoryDatabase {
           const cid = String(r.conversation_id);
           if (!seen.has(cid)) {
             seen.add(cid);
-            addRrf(cid, rank++, weight);
+            addRrf(rrfScores, cid, rank++, weight);
           }
         }
       } catch {
@@ -1870,6 +2049,19 @@ export class T3MemoryDatabase {
       runMetaChannel(conceptExpr, 0.9, 50);
     }
 
+    return { strictExpr, fuzzyOrExpr, conceptExpr, conceptTerms, fuzzyTerms, rrfScores };
+  }
+
+  private runHybridRrfSearch(
+    parsed: ReturnType<typeof parseSearchQuery>,
+    opts: SearchOptions,
+    limit: number,
+    lexical: ReturnType<T3MemoryDatabase['rankLexical']>,
+  ): SearchHit[] {
+    const { phrases, terms } = parsed;
+    const { strictExpr, fuzzyOrExpr, conceptExpr, conceptTerms, fuzzyTerms } = lexical;
+    const rrfScores = opts.queryVector ? new Map(lexical.rrfScores) : lexical.rrfScores;
+
     // Channel 5: Local ONNX Vector Cosine Similarity (<0.2ms in RAM when queryVector is provided!)
     const vectorSims = new Map<string, number>();
     const chunkHits = new Map<string, { sim: number; startOrdinal: number }>();
@@ -1891,7 +2083,7 @@ export class T3MemoryDatabase {
         scored.slice(0, 35).forEach((s, idx) => {
           // Strong semantic weight when vector similarity is genuinely high (>0.62)
           const w = s.sim >= 0.65 ? 2.6 : s.sim >= 0.55 ? 1.8 : 1.0;
-          addRrf(s.id, idx, w);
+          addRrf(rrfScores, s.id, idx, w);
         });
       }
       // Channel 6: long-thread chunk windows, candidate-filtered on large corpora.
@@ -1901,7 +2093,7 @@ export class T3MemoryDatabase {
         .slice(0, 10);
       chunkRanked.forEach(([cid, m], idx) => {
         chunkHits.set(cid, m);
-        addRrf(cid, idx, m.sim >= 0.62 ? 1.4 : 0.7);
+        addRrf(rrfScores, cid, idx, m.sim >= 0.62 ? 1.4 : 0.7);
       });
     }
 
@@ -2391,11 +2583,17 @@ export class T3MemoryDatabase {
     return rows.map(mapMemoryRow);
   }
 
-  public exportMemoryMarkdown(targetPath?: string): void {
+  public hasReadableConversation(): boolean {
+    return !!this.db.prepare(
+      'SELECT 1 FROM conversations WHERE is_subagent = 0 AND mirror_of IS NULL AND has_body = 1 LIMIT 1',
+    ).get();
+  }
+
+  public exportMemoryMarkdown(targetPath?: string, counts?: { withBody: number; embeddings: number }): void {
     try {
       const outPath = targetPath ?? path.join(path.dirname(this.dbPath), 'MEMORY.md');
       const notes = this.listMemories({ limit: 100 });
-      const stats = this.getStats();
+      const stats = counts ?? this.getStats();
 
       const lines: string[] = [
         '# t3Memory — Cross-Agent Persistent Memory',
@@ -2426,7 +2624,13 @@ export class T3MemoryDatabase {
       }
 
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, lines.join('\n'), 'utf8');
+      const output = Buffer.from(lines.join('\n'));
+      try {
+        if (fs.statSync(outPath).size === output.length && fs.readFileSync(outPath).equals(output)) return;
+      } catch {
+        // The export may be missing or unreadable.
+      }
+      fs.writeFileSync(outPath, output);
     } catch {
       // non-fatal
     }
