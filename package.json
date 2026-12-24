@@ -79,6 +79,6 @@
     "CHANGELOG.md"
   ],
   "optionalDependencies": {
-    "onnxruntime-node": "^1.21.0"
+    "onnxruntime-node": "^1.31.1"
   }
 }
